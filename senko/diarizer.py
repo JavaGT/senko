@@ -205,12 +205,18 @@ class Diarizer:
             # CoreML
             if self.device == 'coreml':
                 with suppress_stdout_stderr():
-                    import coremltools as ct
                     self.embeddings_model = None
                     if os.path.exists(config.EMBEDDINGS_COREML_COMPILED_PATH):
                         try:
+                            from .embed_coreml import EmbeddingsProcessorCoreML
+                            self.embeddings_model = EmbeddingsProcessorCoreML(config.VAD_COREML_LIB_PATH, config.EMBEDDINGS_COREML_COMPILED_PATH)
+                        except Exception:
+                            self.embeddings_model = None
+                    if self.embeddings_model is None:
+                        import coremltools as ct
+                        try:
                             from coremltools.models import CompiledMLModel
-                            self.embeddings_model = CompiledMLModel(config.EMBEDDINGS_COREML_COMPILED_PATH)
+                            self.embeddings_model = CompiledMLModel(config.EMBEDDINGS_COREML_COMPILED_PATH) if os.path.exists(config.EMBEDDINGS_COREML_COMPILED_PATH) else None
                         except ImportError:
                             self.embeddings_model = None
                     if self.embeddings_model is None:

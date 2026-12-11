@@ -1079,3 +1079,63 @@ public func vad_free_segments(_ segments: UnsafeMutableRawPointer) {
 public func vad_destroy(_ processorPtr: UnsafeMutableRawPointer) {
     _ = Unmanaged<VADProcessor>.fromOpaque(processorPtr).takeRetainedValue()
 }
+
+public class EmbeddingsProcessor {
+    private var model: MLModel?
+    private let lock = NSLock()
+
+    func loadModel(at path: String) -> Bool {
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuAndNeuralEngine
+        do {
+            model = try MLModel(contentsOf: URL(fileURLWithPath: path), configuration: config)
+            return true
+        } catch {
+            print("Error loading embeddings model: \(error)")
+            return false
+        }
+    }
+
+    func predictBatch16(_ inputPtr: UnsafePointer<Float>, _ outputPtr: UnsafeMutablePointer<Float>) -> Bool {
+        guard let model = model else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            let shape: [NSNumber] = [NSNumber(value: 16), NSNumber(value: 150), NSNumber(value: 80)]
+            let inputArray = try MLMultiArray(shape: shape, dataType: .float32)
+            inputArray.dataPointer.copyMemory(from: UnsafeRawPointer(inputPtr), byteCount: 16 * 150 * 80 * MemoryLayout<Float>.size)
+            let provider = try MLDictionaryFeatureProvider(dictionary: ["input_features": inputArray])
+            let output = try model.prediction(from: provider)
+            guard let outArray = output.featureValue(for: "embeddings")?.multiArrayValue else { return false }
+            UnsafeMutableRawPointer(outputPtr).copyMemory(from: UnsafeRawPointer(outArray.dataPointer), byteCount: 16 * 192 * MemoryLayout<Float>.size)
+            return true
+        } catch {
+            print("Error embeddings predict: \(error)")
+            return false
+        }
+    }
+}
+
+@_cdecl("emb_create")
+public func emb_create() -> UnsafeMutableRawPointer {
+    let processor = EmbeddingsProcessor()
+    return Unmanaged.passRetained(processor).toOpaque()
+}
+
+@_cdecl("emb_load_model")
+public func emb_load_model(_ processorPtr: UnsafeMutableRawPointer, _ modelPath: UnsafePointer<CChar>) -> Int32 {
+    let processor = Unmanaged<EmbeddingsProcessor>.fromOpaque(processorPtr).takeUnretainedValue()
+    let path = String(cString: modelPath)
+    return processor.loadModel(at: path) ? 1 : 0
+}
+
+@_cdecl("emb_predict_batch16")
+public func emb_predict_batch16(_ processorPtr: UnsafeMutableRawPointer, _ inputPtr: UnsafePointer<Float>, _ outputPtr: UnsafeMutablePointer<Float>) -> Int32 {
+    let processor = Unmanaged<EmbeddingsProcessor>.fromOpaque(processorPtr).takeUnretainedValue()
+    return processor.predictBatch16(inputPtr, outputPtr) ? 1 : 0
+}
+
+@_cdecl("emb_destroy")
+public func emb_destroy(_ processorPtr: UnsafeMutableRawPointer) {
+    _ = Unmanaged<EmbeddingsProcessor>.fromOpaque(processorPtr).takeRetainedValue()
+}
