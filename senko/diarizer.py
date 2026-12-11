@@ -71,61 +71,20 @@ class Diarizer:
         self._clustering_arg = clustering
         self._mer_cos = mer_cos
         self._loaded = False
+        self._clustering_loaded = False
 
     def _ensure_loaded(self):
         if self._loaded:
             return
-        if self.vad_model_type == 'pyannote' and self.device != 'coreml':
-            try:
-                import pyannote.audio
-            except ModuleNotFoundError:
-                self.vad_model_type = 'silero'
-
-        # Pyannote VAD
-        if self.vad_model_type == 'pyannote':
-            # CUDA
-            if self.device == 'cuda':
-                try:
-                    from pyannote.audio.utils.reproducibility import ReproducibilityWarning
-                    warnings.filterwarnings("ignore", category=ReproducibilityWarning)
-                except ImportError:
-                    warnings.filterwarnings("ignore", message=".*TensorFloat-32.*", category=UserWarning)
-
-                from pyannote.audio.pipelines import VoiceActivityDetection
-                from pyannote.audio import Model
-
-                # Allow-list needed classes for safe weights-only loading on PyTorch 2.6+
-                from pyannote.audio.core.task import Specifications, Problem, Resolution
-                from pyannote.audio.models.segmentation import PyanNet
-                with torch.serialization.safe_globals([torch.torch_version.TorchVersion, Specifications, Problem, Resolution, PyanNet]):
-                    model = Model.from_pretrained(config.PYANNOTE_SEGMENTATION_PT_MODEL_PATH, map_location=self.torch_device)
-                self.vad_pipeline_pyannote_cuda = VoiceActivityDetection(segmentation=model)
-                self.vad_pipeline_pyannote_cuda.instantiate({
-                    "min_duration_on": 0.25,  # Remove speech regions shorter than 250ms
-                    "min_duration_off": 0.1   # Fill non-speech regions shorter than 100ms
-                })
-                self.vad_pipeline_pyannote_cuda.to(self.torch_device)
-            # CoreML
-            else:
-                from .vad_coreml import VADProcessorCoreML
-                self.vad_processor_pyannote_coreml = VADProcessorCoreML(
-                    lib_path=config.VAD_COREML_LIB_PATH,
-                    model_path=config.PYANNOTE_SEGMENTATION_COREML_MODEL_PATH
-                )
-
-        # Silero VAD
+        if self.device == 'coreml':
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(self._load_vad), pool.submit(self._load_embeddings)]
+                for future in futures:
+                    future.result()
         else:
-            from silero_vad import load_silero_vad, read_audio, get_speech_timestamps
-            self.vad_model_silero = load_silero_vad()
-            self.read_audio_silero = read_audio
-            self.get_speech_timestamps_silero = get_speech_timestamps
-
-        self._print(f'Using {self.vad_model_type} VAD' + (' (CoreML)' if self.device == 'coreml' else ''))
-
-        # silero sets torch threads to 1; set it back to make full use of all cores
-        if self.vad_model_type == 'silero':
-            self._set_torch_num_threads()
-
+            self._load_vad()
+            self._load_embeddings()
         ##############################
         ## Fbank feature extraction ##
         ##############################
@@ -200,6 +159,62 @@ class Diarizer:
         ## Embeddings ##
         ################
 
+        self._loaded = True
+
+    def _load_vad(self):
+        if self.vad_model_type == 'pyannote' and self.device != 'coreml':
+            try:
+                import pyannote.audio
+            except ModuleNotFoundError:
+                self.vad_model_type = 'silero'
+
+        # Pyannote VAD
+        if self.vad_model_type == 'pyannote':
+            # CUDA
+            if self.device == 'cuda':
+                try:
+                    from pyannote.audio.utils.reproducibility import ReproducibilityWarning
+                    warnings.filterwarnings("ignore", category=ReproducibilityWarning)
+                except ImportError:
+                    warnings.filterwarnings("ignore", message=".*TensorFloat-32.*", category=UserWarning)
+
+                from pyannote.audio.pipelines import VoiceActivityDetection
+                from pyannote.audio import Model
+
+                # Allow-list needed classes for safe weights-only loading on PyTorch 2.6+
+                from pyannote.audio.core.task import Specifications, Problem, Resolution
+                from pyannote.audio.models.segmentation import PyanNet
+                with torch.serialization.safe_globals([torch.torch_version.TorchVersion, Specifications, Problem, Resolution, PyanNet]):
+                    model = Model.from_pretrained(config.PYANNOTE_SEGMENTATION_PT_MODEL_PATH, map_location=self.torch_device)
+                self.vad_pipeline_pyannote_cuda = VoiceActivityDetection(segmentation=model)
+                self.vad_pipeline_pyannote_cuda.instantiate({
+                    "min_duration_on": 0.25,  # Remove speech regions shorter than 250ms
+                    "min_duration_off": 0.1   # Fill non-speech regions shorter than 100ms
+                })
+                self.vad_pipeline_pyannote_cuda.to(self.torch_device)
+            # CoreML
+            else:
+                from .vad_coreml import VADProcessorCoreML
+                self.vad_processor_pyannote_coreml = VADProcessorCoreML(
+                    lib_path=config.VAD_COREML_LIB_PATH,
+                    model_path=config.PYANNOTE_SEGMENTATION_COREML_MODEL_PATH
+                )
+
+        # Silero VAD
+        else:
+            from silero_vad import load_silero_vad, read_audio, get_speech_timestamps
+            self.vad_model_silero = load_silero_vad()
+            self.read_audio_silero = read_audio
+            self.get_speech_timestamps_silero = get_speech_timestamps
+
+        self._print(f'Using {self.vad_model_type} VAD' + (' (CoreML)' if self.device == 'coreml' else ''))
+
+        # silero sets torch threads to 1; set it back to make full use of all cores
+        if self.vad_model_type == 'silero':
+            self._set_torch_num_threads()
+
+
+    def _load_embeddings(self):
         # Load embedding model
         with timed_operation("Loading embedding model ........", self.quiet):
             # CoreML
@@ -248,6 +263,10 @@ class Diarizer:
                             dummy = torch.randn(80, 148, 80, device=self.torch_device)
                             _ = self.embeddings_model(dummy)
 
+
+    def _ensure_clustering(self):
+        if self._clustering_loaded:
+            return
         ################
         ## Clustering ##
         ################
@@ -302,7 +321,7 @@ class Diarizer:
             self.umap_hdbscan_cluster = ClusteringClass(**self.umap_hdbscan_config['cluster']['args'])
 
         self._print(f'Using {self.clustering_location.upper()} clustering')
-        self._loaded = True
+        self._clustering_loaded = True
 
     def __del__(self):
         if hasattr(self, 'fbank_extractor') and self.fbank_extractor:
@@ -420,10 +439,13 @@ class Diarizer:
                 )
             samples = samples.astype(np.float32, copy=False)
         elif np.issubdtype(samples.dtype, np.unsignedinteger) and samples.dtype.itemsize == 1:
-            samples = (samples.astype(np.float32) - 128.0) / 128.0
+            samples = samples.astype(np.float32)
+            samples -= 128.0
+            samples /= 128.0
         elif np.issubdtype(samples.dtype, np.signedinteger) and samples.dtype.itemsize in (2, 4):
             max_abs = float(1 << (samples.dtype.itemsize * 8 - 1))
-            samples = samples.astype(np.float32) / max_abs
+            samples = samples.astype(np.float32)
+            samples /= max_abs
         else:
             raise AudioFormatError(
                 "Unsupported in-memory audio dtype. Supported dtypes are floating-point audio normalized "
@@ -676,6 +698,20 @@ class Diarizer:
                 start = (frames - FIXED_FRAMES) // 2
                 all_features[i] = features[start:start + FIXED_FRAMES, :]
 
+        predict_into = getattr(self.embeddings_model, "predict_into", None)
+        if predict_into is not None:
+            padded_rows = ((num_segments + batch_size - 1) // batch_size) * batch_size
+            final_embeddings = np.empty((padded_rows, 192), dtype=np.float32)
+            for i in range(0, num_segments, batch_size):
+                end_idx = min(i + batch_size, num_segments)
+                if end_idx - i == batch_size:
+                    batch_features = all_features[i:end_idx]
+                else:
+                    batch_features = np.zeros((batch_size, FIXED_FRAMES, feature_dim), dtype=np.float32)
+                    batch_features[:end_idx - i] = all_features[i:end_idx]
+                predict_into(batch_features, final_embeddings[i:i + batch_size])
+            return final_embeddings[:num_segments]
+
         embeddings = []
 
         for i in range(0, num_segments, batch_size):
@@ -703,6 +739,7 @@ class Diarizer:
     @time_method('clustering_time', 'Clustering', last=True)
     def _perform_clustering(self, embeddings, subsegments):
         self._ensure_loaded()
+        self._ensure_clustering()
         wav_length = subsegments[-1][1]  # Using last segment's end time
 
         with suppress_stdout_stderr():
@@ -715,10 +752,8 @@ class Diarizer:
                 labels = self.umap_hdbscan_cluster(embeddings)
 
         # Normalize labels to consecutive integers starting from 0 (these will be incremented by 1 when creating final speaker IDs)
-        new_labels = np.zeros(len(labels), dtype=int)
-        uniq = np.unique(labels)
-        for i in range(len(uniq)):
-            new_labels[labels==uniq[i]] = i
+        uniq, new_labels = np.unique(labels, return_inverse=True)
+        new_labels = new_labels.reshape(-1)
 
         # Calculate speaker centroids (voice fingerprints)
         centroids = {}

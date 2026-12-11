@@ -4,8 +4,6 @@
 # Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
 
 import numpy as np
-from sklearn.cluster import KMeans
-from sklearn.metrics.pairwise import cosine_similarity
 
 def _label_centers(x, labels):
     uniq, inverse = np.unique(labels, return_inverse=True)
@@ -49,9 +47,8 @@ class SpectralCluster:
         return labels
 
     def get_sim_mat(self, X):
-        # Cosine similarities
-        M = cosine_similarity(X, X)
-        return M
+        from sklearn.metrics.pairwise import cosine_similarity
+        return cosine_similarity(X, X)
 
     def p_pruning(self, A, pval=None):
         if pval is None:
@@ -94,7 +91,7 @@ class SpectralCluster:
         return emb, num_of_spk
 
     def cluster_embs(self, emb, k):
-        # Use scikit-learn's KMeans
+        from sklearn.cluster import KMeans
         kmeans = KMeans(n_clusters=k, random_state=0)
         labels = kmeans.fit_predict(emb)
         return labels
@@ -177,6 +174,7 @@ class CommonClustering:
         return labels
 
     def filter_minor_cluster(self, labels, x, min_cluster_size):
+        from sklearn.metrics.pairwise import cosine_similarity
         uniq, inverse = np.unique(labels, return_inverse=True)
         counts = np.bincount(inverse)
         minor_clusters = counts < min_cluster_size
@@ -195,7 +193,7 @@ class CommonClustering:
         return labels
 
     def merge_by_cos(self, labels, x, cos_thr):
-        # merge the similar speakers by cosine similarity
+        from sklearn.metrics.pairwise import cosine_similarity
         assert cos_thr > 0 and cos_thr <= 1
         while True:
             cset = np.unique(labels)

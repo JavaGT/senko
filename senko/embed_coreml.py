@@ -30,17 +30,22 @@ class EmbeddingsProcessorCoreML:
         if not self.lib.emb_load_model(self.processor, model_path.encode("utf-8")):
             raise RuntimeError(f"Failed to load embeddings model from {model_path}")
 
-    def predict(self, features):
-        x = np.ascontiguousarray(features["input_features"], dtype=np.float32)
+    def predict_into(self, input_features, out):
+        x = np.ascontiguousarray(input_features, dtype=np.float32)
         if x.shape != (16, 150, 80):
-            raise ValueError(f"Expected input_features shape (16, 150, 80), got {x.shape}")
-        out = np.empty((16, 192), dtype=np.float32)
+            raise ValueError(f"Expected input shape (16, 150, 80), got {x.shape}")
+        if out.shape != (16, 192) or out.dtype != np.float32 or not out.flags.c_contiguous:
+            raise ValueError(f"Expected contiguous float32 output shape (16, 192), got {out.shape} {out.dtype}")
         if not self.lib.emb_predict_batch16(
             self.processor,
             x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ):
             raise RuntimeError("CoreML embeddings predict failed")
+
+    def predict(self, features):
+        out = np.empty((16, 192), dtype=np.float32)
+        self.predict_into(features["input_features"], out)
         return {"embeddings": out}
 
     def __del__(self):
