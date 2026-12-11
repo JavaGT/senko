@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <thread>
 #include <vector>
@@ -302,16 +303,16 @@ private:
 };
 
 template <typename AudioReader>
-static FbankResult extract_features_impl(const AudioReader& audio_reader,
+static FbankResult extract_features_impl(FeatureComputer& fc,
+                                         const AudioReader& audio_reader,
                                          const std::vector<std::pair<float, float>>& subsegments) {
     const size_t total_samples = audio_reader.num_samples();
-
-    FeatureComputer fc;
     constexpr size_t mel_bins = 80;
     constexpr size_t max_frames_per_subseg = 150;
     constexpr size_t sample_rate = 16000;
 
-    std::vector<float> big_features(subsegments.size() * max_frames_per_subseg * mel_bins, 0.f);
+    const size_t big_capacity = subsegments.size() * max_frames_per_subseg * mel_bins;
+    std::unique_ptr<float[]> big_storage(new float[big_capacity]);
     std::vector<size_t> frames_per_subsegment(subsegments.size());
     std::vector<size_t> subsegment_offsets(subsegments.size());
 
@@ -367,7 +368,7 @@ static FbankResult extract_features_impl(const AudioReader& audio_reader,
 
             size_t write_ptr = my_off;
             for (const auto& frame : feat2d) {
-                std::copy(frame.begin(), frame.end(), big_features.begin() + static_cast<long>(write_ptr));
+                std::copy(frame.begin(), frame.end(), big_storage.get() + write_ptr);
                 write_ptr += mel_bins;
             }
         }
@@ -386,8 +387,7 @@ static FbankResult extract_features_impl(const AudioReader& audio_reader,
     }
 
     const size_t used_size = global_offset.load();
-    big_features.resize(used_size);
-    big_features.shrink_to_fit();
+    std::vector<float> big_features(big_storage.get(), big_storage.get() + used_size);
 
     return {big_features, frames_per_subsegment, subsegment_offsets};
 }
@@ -401,10 +401,10 @@ FbankResult FbankExtractor::extract_features(const std::string& wav_path, const 
     if (!wav_reader.valid()) {
         return {{}, {}, {}};
     }
-    return extract_features_impl(wav_reader, subsegments);
+    return extract_features_impl(feature_computer_, wav_reader, subsegments);
 }
 
 FbankResult FbankExtractor::extract_features_from_memory(const float* samples, size_t num_samples, const std::vector<std::pair<float, float>>& subsegments) {
     MemoryAudioReader audio_reader(samples, num_samples);
-    return extract_features_impl(audio_reader, subsegments);
+    return extract_features_impl(feature_computer_, audio_reader, subsegments);
 }

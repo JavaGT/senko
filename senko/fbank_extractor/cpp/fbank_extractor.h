@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include "feature_computer.h"
 
 struct FbankResult {
     std::vector<float> features;
@@ -16,4 +17,7 @@ public:
 
     FbankResult extract_features(const std::string& wav_path, const std::vector<std::pair<float, float>>& subsegments);
     FbankResult extract_features_from_memory(const float* samples, size_t num_samples, const std::vector<std::pair<float, float>>& subsegments);
+
+private:
+    FeatureComputer feature_computer_;
 };

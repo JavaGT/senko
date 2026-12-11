@@ -15,7 +15,7 @@ public:
 
     void init_mel_bins(float sample_frequency, int window_length_padded);
 
-    std::vector<std::pair<int, std::vector<float>>> get_mel_bins() {
+    const std::vector<std::pair<int, std::vector<float>>>& get_mel_bins() {
         return mel_bins_;
     }
 

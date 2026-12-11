@@ -9,6 +9,7 @@ FramePreprocessor::FramePreprocessor(
         const FrameExtractionOptions &frame_opts) : opts_(frame_opts),
                                                                 generator_(0),
                                                                 distribution_(0, 1.0) {
+    build_window_cache();
 }
 
 void FramePreprocessor::dither(std::vector<float> &wav_data) {
@@ -36,35 +37,39 @@ void FramePreprocessor::pre_emphasis(std::vector<float> &wav_data) {
     wav_data[0] -= pre_emphasis_coefficient * wav_data[0];
 }
 
-void FramePreprocessor::windows_function(std::vector<float> &wav_data) {
-    std::vector<float> window;
+void FramePreprocessor::build_window_cache() {
     int frame_length = opts_.compute_window_size();
-    assert(wav_data.size() == frame_length);
-    window.resize(frame_length);
+    window_cache_.resize(frame_length);
     double a = 2 * M_PI / (frame_length - 1);
     for (size_t i = 0; i < frame_length; i++) {
         double i_fl = static_cast<double>(i);
         if (opts_.window_type == "hanning") {
-            window[i] = 0.5 - 0.5 * cos(a * i_fl);
+            window_cache_[i] = 0.5 - 0.5 * cos(a * i_fl);
         } else if (opts_.window_type == "sine") {
-            // when you are checking ws wikipedia, please
-            // note that 0.5 * a = M_PI/(frame_length-1)
-            window[i] = sin(0.5 * a * i_fl);
+            window_cache_[i] = sin(0.5 * a * i_fl);
         } else if (opts_.window_type == "hamming") {
-            window[i] = 0.54 - 0.46 * cos(a * i_fl);
-        } else if (opts_.window_type == "povey") {  // like hamming but goes to zero at edges.
-            window[i] = pow(0.5 - 0.5 * cos(a * i_fl), 0.85);
+            window_cache_[i] = 0.54 - 0.46 * cos(a * i_fl);
+        } else if (opts_.window_type == "povey") {
+            window_cache_[i] = pow(0.5 - 0.5 * cos(a * i_fl), 0.85);
         } else if (opts_.window_type == "rectangular") {
-            window[i] = 1.0;
+            window_cache_[i] = 1.0;
         } else if (opts_.window_type == "blackman") {
-            window[i] = opts_.blackman_coefficient - 0.5 * cos(a * i_fl) +
+            window_cache_[i] = opts_.blackman_coefficient - 0.5 * cos(a * i_fl) +
                         (0.5 - opts_.blackman_coefficient) * cos(2 * a * i_fl);
         } else {
             std::cerr << "Unknown window type " << opts_.window_type << std::endl;
         }
     }
+}
+
+void FramePreprocessor::windows_function(std::vector<float> &wav_data) {
+    int frame_length = opts_.compute_window_size();
+    assert(wav_data.size() == frame_length);
+    if (window_cache_.size() != static_cast<size_t>(frame_length)) {
+        build_window_cache();
+    }
     for (size_t i = 0; i < wav_data.size(); i++) {
-        wav_data[i] *= window[i];
+        wav_data[i] *= window_cache_[i];
     }
 }
 

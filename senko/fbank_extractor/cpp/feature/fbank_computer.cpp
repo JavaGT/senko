@@ -1,6 +1,7 @@
 // Code adapted from https://github.com/modelscope/3D-Speaker/tree/main/runtime/onnxruntime/feature
 // which itself seems to be adapted from Kaldi (https://github.dev/kaldi-asr/kaldi)
 
+#include <algorithm>
 #include <iostream>
 #include "fbank_computer.h"
 #include "fbank_utils.h"
@@ -31,7 +32,7 @@ Feature FbankComputer::compute_feature(std::span<float> float_wav_data) {
     float epsilon = std::numeric_limits<float>::epsilon();
     int fbank_num_bins = opts_.get_fbank_num_bins();
 
-    std::vector<std::pair<int, std::vector<float>>> mel_bins = mel_bank_processor_.get_mel_bins();
+    const std::vector<std::pair<int, std::vector<float>>>& mel_bins = mel_bank_processor_.get_mel_bins();
 
     // std::cout << "frame_length: " << frame_length << " "
     //           << "frame_shift: " << frame_shift << " "
@@ -42,14 +43,18 @@ Feature FbankComputer::compute_feature(std::span<float> float_wav_data) {
     //           << "epsilon: " << epsilon
     //           << std::endl;
 
+    std::vector<float> cur_wav_data(frame_length);
+    std::vector<std::complex<float>> cur_window_data(fft_n);
+    std::vector<float> power(fft_n / 2);
+
     for (int i = 0; i < num_frames; i++) {
-        std::vector<float> cur_wav_data(float_wav_data.data() + i * frame_shift,
-                                        float_wav_data.data() + i * frame_shift + frame_length);
+        std::copy(float_wav_data.data() + i * frame_shift,
+                  float_wav_data.data() + i * frame_shift + frame_length,
+                  cur_wav_data.begin());
         // Contain dither,
         frame_preprocessor_.frame_pre_process(cur_wav_data);
 
         // build FFT
-        std::vector<std::complex<float>> cur_window_data(fft_n);
         for (int j = 0; j < fft_n; j++) {
             if (j < frame_length) {
                 cur_window_data[j] = std::complex<float>(cur_wav_data[j], 0.0);
@@ -58,7 +63,6 @@ Feature FbankComputer::compute_feature(std::span<float> float_wav_data) {
             }
         }
         custom_fft(bit_rev_index_, sin_tbl_, cur_window_data);
-        std::vector<float> power(fft_n / 2);
         for (int j = 0; j < fft_n / 2; j++) {
             power[j] = cur_window_data[j].real() * cur_window_data[j].real() +
                        cur_window_data[j].imag() * cur_window_data[j].imag();

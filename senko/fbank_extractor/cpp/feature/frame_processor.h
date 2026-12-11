@@ -29,7 +29,10 @@ public:
     void frame_pre_process(std::vector<float> &wav_data);
 
 private:
+    void build_window_cache();
+
     FrameExtractionOptions opts_;
+    std::vector<float> window_cache_;
     std::default_random_engine generator_;
     std::normal_distribution<float> distribution_;
 };
