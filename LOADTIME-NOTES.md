@@ -131,13 +131,52 @@ Caveats, honestly:
   faithfully into the lazy loader but not run). Review those paths
   before merging for non-macOS.
 
+## Addendum: pre-compiled saved state shipped in the package (commit `21ba67e`)
+
+Question asked after the first report: can compiling be saved state we
+load, instead of something done live? Yes — two flavours now exist:
+
+1. Per-machine cache (above): compiled once per machine, saved under
+   `~/.cache/senko/coreml/`, loaded after.
+2. Shipped pre-compiled copy (this addendum): `compile_model` run once
+   here; the resulting 14 MB `models/camplusplus_batch16-<key>.mlmodelc`
+   is committed in the package (same pattern as the already-shipped VAD
+   `.mlmodelc`; CMake installs the whole `models/` dir into the wheel).
+   The loader prefers it, guarded by the content hash in its name:
+   `<key>` is the SHA-256 prefix of the `.mlpackage` on disk, so after a
+   model change the shipped copy simply misses and the per-machine
+   cache / stock fallbacks take over. Regeneration command is in
+   `models/README.md`.
+
+Measured (fresh processes): compile once 0.20 s; first load of the
+saved artifact with a cold OS CoreML cache **4.19 s**, warm **0.10 s**;
+predictions bit-identical to the `.mlpackage` load (max diff 0.0).
+Fallbacks verified by removal tests: shipped copy present → used (no
+per-machine cache created); shipped copy removed → per-machine
+compile-cache path used, correct output. Warm timings and payloads
+unchanged after this commit (construct 0.06 s lazy / 1.9 s warmup=True;
+payloads identical to the pre-addendum patched runs).
+
+Honest limit: the ~4.2 s first-load runtime compile is per artifact
+per machine — Apple's runtime compiles the saved model for the device
+on first use and caches that itself. No shipped file can skip it; a
+*differently compiled* copy of the same model pays it again (verified).
+Shipping saves the 0.2 s live-compile step and makes first runs
+deterministic; it does not change warm behaviour.
+
+UMAP clarification: UMAP (umap-learn) is only called by the
+UMAP+HDBSCAN clustering branch for audio ≥1200 s (20 min). Short clips
+take the spectral branch and never call it, so with lazy imports the
+library (and its numba JIT) is never loaded for them — except that
+`warmup=True` deliberately loads it at construction for a 320-point
+warmup fit, so a first long-audio call is fast. `warmup=False` (bench
+resident, batch CLI) never touches UMAP on short audio.
+
 ## Remaining bottlenecks / next avenues
 
-- First-ever per-machine CoreML runtime compile (~4.2 s) is inherent to
-  loading a compiled model on a new machine. Shipping a precompiled
-  `.mlmodelc` in the package (like the VAD model) would save only the
-  0.2 s `compile_model` step, not this; rejected for now (binary in
-  repo, arch/macOS compat questions) in favour of the runtime cache.
+- First-ever per-machine CoreML runtime compile (~4.2 s) remains, for
+  the reason in the addendum. It is now a once-per-machine cost either
+  way (shipped artifact + OS cache).
 - `import coremltools` (~0.7 s) is paid on every embeddings load. A
   Swift/ctypes loader like the VAD path could avoid it, at the cost of
   a new native surface — not attempted.
