@@ -7,9 +7,11 @@ import numpy as np
 
 def _label_centers(x, labels):
     uniq, inverse = np.unique(labels, return_inverse=True)
-    sums = np.zeros((len(uniq), x.shape[1]), dtype=np.float64)
-    np.add.at(sums, inverse, x)
+    inverse = inverse.reshape(-1)
     counts = np.bincount(inverse, minlength=len(uniq)).astype(np.float64)
+    sums = np.empty((len(uniq), x.shape[1]), dtype=np.float64)
+    for j in range(x.shape[1]):
+        sums[:, j] = np.bincount(inverse, weights=x[:, j], minlength=len(uniq))
     return uniq, sums / counts[:, None]
 
 
@@ -33,7 +35,9 @@ class SpectralCluster:
         prunned_sim_mat = self.p_pruning(sim_mat, pval)
 
         # Symmetrization
-        sym_prund_sim_mat = 0.5 * (prunned_sim_mat + prunned_sim_mat.T)
+        prunned_sim_mat += prunned_sim_mat.T
+        prunned_sim_mat *= 0.5
+        sym_prund_sim_mat = prunned_sim_mat
 
         # Laplacian calculation
         laplacian = self.get_laplacian(sym_prund_sim_mat)
@@ -64,9 +68,9 @@ class SpectralCluster:
     def get_laplacian(self, M):
         M[np.diag_indices(M.shape[0])] = 0
         D = np.sum(np.abs(M), axis=1)
-        D = np.diag(D)
-        L = D - M
-        return L
+        M *= -1
+        M[np.diag_indices(M.shape[0])] += D
+        return M
 
     def get_spec_embs(self, L, k_oracle=None):
         if k_oracle is None:
