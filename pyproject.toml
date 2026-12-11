@@ -55,7 +55,6 @@ dependencies = [
     "numba",
     "llvmlite",
     "pyyaml",
-    "soundfile",
     "termcolor",
     "psutil",
     "colour-science",
