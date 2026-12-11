@@ -9,6 +9,8 @@ install()
 import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.metrics.pairwise import cosine_similarity
+from .. import config as _config
+_config.ensure_numba_cache()
 import umap
 import hdbscan
 

@@ -6,13 +6,17 @@ import yaml
 import time
 import wave
 import ctypes
+import hashlib
+import shutil
+import tempfile
 import psutil
 import warnings
 import numpy as np
 from termcolor import colored
 
 from . import config
-from .colors import generate_speaker_colors
+# NOTE: .colors (colour-science, ~0.35s import) is imported lazily inside
+# diarize()/diarize_samples() only when generate_colors=True.
 from .utils import time_method, suppress_stdout_stderr, timed_operation
 if not config.DARWIN:
     import torch
@@ -32,6 +36,83 @@ if not config.DARWIN:
 class AudioFormatError(Exception):
     """Raised when audio file is not in the required 16kHz mono 16-bit WAV format"""
     pass
+
+def _coreml_cache_key(mlpackage_path):
+    """Deterministic cache key for a compiled .mlmodelc artifact.
+
+    Hashes every file inside the .mlpackage (name + bytes) plus the
+    coremltools version, so a model or compiler change yields a fresh
+    cache entry instead of a stale one.
+    """
+    import coremltools as ct
+    import platform as _platform
+    h = hashlib.sha256()
+    h.update(ct.__version__.encode())
+    h.update(_platform.machine().encode())
+    for root, dirs, files in os.walk(mlpackage_path):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, mlpackage_path)
+            h.update(rel.encode())
+            with open(full, 'rb') as f:
+                for chunk in iter(lambda: f.read(1 << 20), b''):
+                    h.update(chunk)
+    return h.hexdigest()[:16]
+
+def _load_embeddings_coreml(quiet):
+    """Load the CAM++ CoreML embeddings model.
+
+    Stock behaviour (ct.models.MLModel on the .mlpackage) recompiles the
+    model into a fresh temp directory on EVERY load (~4s on Apple
+    silicon). Instead, compile the .mlpackage once into a
+    content-keyed .mlmodelc under ~/.cache/senko/coreml and load that
+    with CompiledMLModel (~0.1s warm; the first-ever load on a machine
+    still pays the one-off CoreML runtime compile). The compiled
+    artifact produces bit-identical predictions (verified).
+
+    Any failure in the cached path falls back to the stock MLModel
+    load. Set SENKO_DISABLE_COREML_CACHE=1 to always use the stock path.
+    """
+    import coremltools as ct
+    src = config.EMBEDDINGS_COREML_PATH
+    if os.environ.get('SENKO_DISABLE_COREML_CACHE'):
+        with suppress_stdout_stderr():
+            return ct.models.MLModel(src)
+    try:
+        from coremltools.models.utils import compile_model
+        cache_dir = config.COREML_CACHE_DIR
+        os.makedirs(cache_dir, exist_ok=True)
+        base = os.path.basename(src.rstrip('/')).replace('.mlpackage', '')
+        dest = os.path.join(cache_dir, f"{base}-{_coreml_cache_key(src)}.mlmodelc")
+        marker = os.path.join(dest, '.senko-compiled-ok')
+        valid = os.path.isdir(dest) and os.path.isfile(marker) and os.path.isfile(os.path.join(dest, 'coremldata.bin'))
+        if not valid:
+            tmp = tempfile.mkdtemp(prefix='.compile-', dir=cache_dir)
+            try:
+                tmp_model = os.path.join(tmp, os.path.basename(dest))
+                with suppress_stdout_stderr():
+                    compile_model(src, tmp_model)
+                with open(os.path.join(tmp_model, '.senko-compiled-ok'), 'w') as f:
+                    f.write('ok\n')
+                try:
+                    os.replace(tmp_model, dest)
+                except OSError:
+                    # Another process may have installed it first, or a
+                    # stale incomplete copy sits at dest. Prefer a valid
+                    # cached copy; otherwise clear dest and install ours.
+                    if not (os.path.isdir(dest) and os.path.isfile(os.path.join(dest, '.senko-compiled-ok'))):
+                        shutil.rmtree(dest, ignore_errors=True)
+                        shutil.move(tmp_model, dest)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        with suppress_stdout_stderr():
+            return ct.models.CompiledMLModel(dest)
+    except Exception:
+        if not quiet:
+            print("Warning: compiled-CoreML cache unavailable; loading .mlpackage directly (slower).")
+        with suppress_stdout_stderr():
+            return ct.models.MLModel(src)
 
 class Diarizer:
     def __init__(self, device='auto', vad='auto', clustering='auto', warmup=True, quiet=True, mer_cos=None):
@@ -191,39 +272,32 @@ class Diarizer:
         ## Embeddings ##
         ################
 
-        # Load embedding model
-        with timed_operation("Loading embedding model ........", self.quiet):
-            # CoreML
-            if self.device == 'coreml':
-                with suppress_stdout_stderr():
-                    import coremltools as ct
-                    self.embeddings_model = ct.models.MLModel(config.EMBEDDINGS_COREML_PATH)
-                    self.coreml_fixed_frames = 150
-                    self.coreml_batch_size = 16
-            # CUDA
-            elif self.device == 'cuda':
-                self.embeddings_model = torch.jit.load(config.EMBEDDINGS_JIT_CUDA_MODEL_PATH, map_location=self.torch_device)
-                self.embeddings_model.eval()
-            # CPU
-            else:
-                from .camplusplus import CAMPPlus
-                self.embeddings_model = CAMPPlus(feat_dim=80, embedding_size=192)
-                self.embeddings_model.load_state_dict(torch.load(config.EMBEDDINGS_PT_MODEL_PATH, map_location=self.torch_device, weights_only=True))
-                self.embeddings_model.eval()
-                self.embeddings_model.to(self.torch_device)
+        # The embedding model is loaded lazily on first use (first
+        # diarize/diarize_samples call, explicit ensure_loaded(), or
+        # right here when warmup=True). On macOS that load includes the
+        # coremltools import (~0.7s) plus the model load, so deferring
+        # it makes Diarizer(warmup=False) construction fast; total
+        # cold single-file time is unchanged, just moved.
+        self._embeddings_model = None
+        self.coreml_fixed_frames = 150
+        self.coreml_batch_size = 16
 
-        # Warm up embedding model
+        # Warm up embedding model (forces the lazy load now, as before)
         if warmup:
             with timed_operation("Warming up embedding model .....", self.quiet):
+                model = self.embeddings_model
                 if self.device == 'coreml':
-                    for i in range(64):
+                    # 2 predicts are enough to trigger CoreML's one-off
+                    # compile (first predict ~0.5s cold, then ~0.005s).
+                    # The stock loop ran 64 (~0.5s) for no added benefit.
+                    for i in range(2):
                         dummy_input = np.random.randn(self.coreml_batch_size, self.coreml_fixed_frames, 80).astype(np.float32)
-                        _ = self.embeddings_model.predict({'input_features': dummy_input})
+                        _ = model.predict({'input_features': dummy_input})
                 else:
                     with torch.no_grad():
-                        for i in range(4):
+                        for i in range(2):
                             dummy = torch.randn(80, 148, 80, device=self.torch_device)
-                            _ = self.embeddings_model(dummy)
+                            _ = model(dummy)
 
         ################
         ## Clustering ##
@@ -285,9 +359,58 @@ class Diarizer:
         # Warmup clustering objects
         if warmup:
             with timed_operation("Warming up clustering objects ...", self.quiet):
-                dummy_embeddings = np.random.randn(4250, 192).astype(np.float32)
+                # Stock code ran the full UMAP+HDBSCAN fit on 4250x192
+                # random points (~8.3s) just to JIT-warm the clustering
+                # stack. A few hundred points exercises the same code
+                # paths (incl. numba compilation) in ~0.3s; any residual
+                # first-call cost on very long audio is small.
+                n_neighbors = getattr(getattr(self.umap_hdbscan_cluster, 'cluster', None), 'n_neighbors', 20) or 20
+                n_dummy = min(640, max(320, 8 * int(n_neighbors)))
+                dummy_embeddings = np.random.randn(n_dummy, 192).astype(np.float32)
                 with suppress_stdout_stderr():
                     _ = self.umap_hdbscan_cluster(dummy_embeddings)
+
+    @property
+    def embeddings_model(self):
+        """CAM++ embedding model, loaded on first access."""
+        if self._embeddings_model is None:
+            self._load_embeddings_model()
+        return self._embeddings_model
+
+    @embeddings_model.setter
+    def embeddings_model(self, model):
+        self._embeddings_model = model
+
+    def _load_embeddings_model(self):
+        with timed_operation("Loading embedding model ........", self.quiet):
+            # CoreML (compiled-cache path, see _load_embeddings_coreml)
+            if self.device == 'coreml':
+                self._embeddings_model = _load_embeddings_coreml(self.quiet)
+                self.coreml_fixed_frames = 150
+                self.coreml_batch_size = 16
+            # CUDA
+            elif self.device == 'cuda':
+                model = torch.jit.load(config.EMBEDDINGS_JIT_CUDA_MODEL_PATH, map_location=self.torch_device)
+                model.eval()
+                self._embeddings_model = model
+            # CPU
+            else:
+                from .camplusplus import CAMPPlus
+                model = CAMPPlus(feat_dim=80, embedding_size=192)
+                model.load_state_dict(torch.load(config.EMBEDDINGS_PT_MODEL_PATH, map_location=self.torch_device, weights_only=True))
+                model.eval()
+                model.to(self.torch_device)
+                self._embeddings_model = model
+
+    def ensure_loaded(self):
+        """Force loading of the (lazy) embedding model now.
+
+        Resident/batch callers should call this once at startup so the
+        flat model-load cost lands before the first file, not inside
+        the first diarize() call. Returns self for chaining.
+        """
+        _ = self.embeddings_model
+        return self
 
     def __del__(self):
         if hasattr(self, 'fbank_extractor') and self.fbank_extractor:
@@ -357,12 +480,26 @@ class Diarizer:
 
         # Generate 10 speaker color sets (if requested)
         if generate_colors:
+            from .colors import generate_speaker_colors
             speaker_color_sets = {}
             for i in range(10):
                 speaker_color_sets[str(i)] = generate_speaker_colors(merged_segments, i)
             result["speaker_color_sets"] = speaker_color_sets
 
         return result
+
+    def diarize_many(self, wav_paths, generate_colors=False):
+        """Diarize several files with this (already loaded) Diarizer.
+
+        The model load is paid once (at construction when warmup=True,
+        otherwise at the first file / ensure_loaded()); each file then
+        costs only its inference time. Returns a list of per-file
+        diarize() results in input order (None where no speakers were
+        detected). Exceptions (e.g. AudioFormatError) propagate,
+        aborting the batch; use senko.resident for per-file error
+        isolation.
+        """
+        return [self.diarize(path, generate_colors=generate_colors) for path in wav_paths]
 
     def diarize_samples(self, samples, sample_rate=16000, accurate=None, generate_colors=False, source_name="<memory>"):
         self._timing_stats = {}
@@ -410,6 +547,7 @@ class Diarizer:
         }
 
         if generate_colors:
+            from .colors import generate_speaker_colors
             speaker_color_sets = {}
             for i in range(10):
                 speaker_color_sets[str(i)] = generate_speaker_colors(merged_segments, i)

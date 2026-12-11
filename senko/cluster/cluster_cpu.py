@@ -4,10 +4,22 @@
 # Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
 
 import numpy as np
-from sklearn.cluster import KMeans
-from sklearn.metrics.pairwise import cosine_similarity
-import umap
-import hdbscan
+
+# Heavy clustering deps (scikit-learn, umap, hdbscan, numba via umap) sum
+# to ~1-3s of import time. They are imported lazily on first actual use
+# below so that constructing a Diarizer (and short-clip spectral
+# diarization, which never touches UMAP) does not pay for them.
+_KMeans = None
+_cosine_similarity = None
+
+def _load_sklearn():
+    global _KMeans, _cosine_similarity
+    if _KMeans is None:
+        from sklearn.cluster import KMeans
+        from sklearn.metrics.pairwise import cosine_similarity
+        _KMeans = KMeans
+        _cosine_similarity = cosine_similarity
+    return _KMeans, _cosine_similarity
 
 class SpectralCluster:
     """A spectral clustering method using unnormalized Laplacian of affinity matrix.
@@ -44,6 +56,7 @@ class SpectralCluster:
 
     def get_sim_mat(self, X):
         # Cosine similarities
+        _, cosine_similarity = _load_sklearn()
         M = cosine_similarity(X, X)
         return M
 
@@ -88,6 +101,7 @@ class SpectralCluster:
 
     def cluster_embs(self, emb, k):
         # Use scikit-learn's KMeans
+        KMeans, _ = _load_sklearn()
         kmeans = KMeans(n_clusters=k, random_state=0)
         labels = kmeans.fit_predict(emb)
         return labels
@@ -115,6 +129,12 @@ class UmapHdbscan:
         self.metric = metric
 
     def __call__(self, X):
+        # Deferred imports: umap pulls in numba (~1-3s cold). Enable the
+        # on-disk njit cache first so umap's compiled helpers are reused.
+        from .. import config as _config
+        _config.ensure_numba_cache()
+        import umap
+        import hdbscan
         umap_X = umap.UMAP(
             n_neighbors=self.n_neighbors,
             min_dist=0.0,
@@ -179,6 +199,7 @@ class CommonClustering:
         major_cset = cset[major_idx]
         major_center = np.stack([x[labels == i].mean(0) \
             for i in major_cset])
+        _, cosine_similarity = _load_sklearn()
         for i in range(len(labels)):
             if labels[i] in minor_cset:
                 cos_sim = cosine_similarity(x[i][np.newaxis], major_center)
@@ -195,6 +216,7 @@ class CommonClustering:
                 break
             centers = np.stack([x[labels == i].mean(0) \
                 for i in cset])
+            _, cosine_similarity = _load_sklearn()
             affinity = cosine_similarity(centers, centers)
             affinity = np.triu(affinity, 1)
             idx = np.unravel_index(np.argmax(affinity), affinity.shape)

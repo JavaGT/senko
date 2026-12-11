@@ -59,14 +59,36 @@ EMBEDDINGS_PT_MODEL_PATH = str(MODELS / 'speech_campplus_sv_zh_en_16k-common_adv
 EMBEDDINGS_COREML_PATH = str(MODELS / 'camplusplus_batch16.mlpackage')
 
 # Numba compilation caching directory (~/.cache/senko/numba_cache)
+# Setting the env var is cheap; importing numba itself (~0.2s) is deferred
+# to ensure_numba_cache() so that `import senko` stays light. The njit
+# cache patch only ever mattered for umap's JIT-compiled helpers, which
+# are now imported lazily at first UMAP clustering call.
 cache_dir = Path.home() / '.cache' / 'senko' / 'numba_cache'
 cache_dir.mkdir(parents=True, exist_ok=True)
 os.environ['NUMBA_CACHE_DIR'] = str(cache_dir)
 
-# Patch numba.njit to enable disk caching for all decorated functions
-import numba
-_original_njit = numba.njit
-def cached_njit(*args, **kwargs):
-    kwargs['cache'] = True
-    return _original_njit(*args, **kwargs)
-numba.njit = cached_njit
+_numba_cache_enabled = False
+
+def ensure_numba_cache():
+    """Import numba (once) and patch numba.njit to enable disk caching.
+
+    Call this before importing umap so umap's njit-decorated functions
+    load from ~/.cache/senko/numba_cache instead of recompiling.
+    Idempotent.
+    """
+    global _numba_cache_enabled
+    if _numba_cache_enabled:
+        return
+    import numba
+    _original_njit = numba.njit
+    def cached_njit(*args, **kwargs):
+        kwargs['cache'] = True
+        return _original_njit(*args, **kwargs)
+    numba.njit = cached_njit
+    _numba_cache_enabled = True
+
+# Compiled CoreML cache (~/.cache/senko/coreml): coremltools recompiles
+# .mlpackage models into a fresh temp dir on every MLModel() load (~4s).
+# The diarizer compiles the embeddings .mlpackage once into a
+# content-keyed .mlmodelc here and reuses it across processes.
+COREML_CACHE_DIR = Path.home() / '.cache' / 'senko' / 'coreml'

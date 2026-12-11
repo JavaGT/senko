@@ -64,6 +64,9 @@ dependencies = [
     "coremltools; sys_platform == 'darwin'"
 ]
 
+[project.scripts]
+senko-resident = "senko.resident:main"
+
 [project.optional-dependencies]
 # CUDA 12 capable driver + CUDA compute capability < 7.5
 nvidia-old = [
