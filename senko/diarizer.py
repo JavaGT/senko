@@ -42,12 +42,18 @@ def _coreml_cache_key(mlpackage_path):
 
     Hashes every file inside the .mlpackage (name + bytes) plus the
     coremltools version, so a model or compiler change yields a fresh
-    cache entry instead of a stale one.
+    cache entry instead of a stale one. The version comes from
+    importlib.metadata (no coremltools import -- that costs ~0.7s and
+    the Swift load path must stay coremltools-free).
     """
-    import coremltools as ct
     import platform as _platform
+    from importlib.metadata import version as _pkg_version
+    try:
+        ct_version = _pkg_version('coremltools')
+    except Exception:
+        ct_version = 'unknown'
     h = hashlib.sha256()
-    h.update(ct.__version__.encode())
+    h.update(ct_version.encode())
     h.update(_platform.machine().encode())
     for root, dirs, files in os.walk(mlpackage_path):
         dirs.sort()
@@ -68,6 +74,59 @@ def _try_load_compiled(ct, path):
     except Exception:
         return None
 
+def _try_load_swift_embeddings(path, quiet):
+    """Load a compiled .mlmodelc via the Swift bridge; None on any failure.
+
+    This is the fast path: no coremltools import. Set
+    SENKO_DISABLE_SWIFT_EMBEDDINGS=1 to skip it (coremltools paths then
+    handle the load).
+    """
+    if os.environ.get('SENKO_DISABLE_SWIFT_EMBEDDINGS'):
+        return None
+    try:
+        from .embeddings_coreml import EmbeddingsProcessorCoreML
+        return EmbeddingsProcessorCoreML(config.EMBEDDINGS_COREML_LIB_PATH, path)
+    except Exception:
+        if not quiet:
+            print("Warning: Swift embeddings loader unavailable; falling back to coremltools.")
+        return None
+
+def _ensure_compiled_cache(src, key, base):
+    """Ensure the per-machine compiled cache artifact exists; return its path.
+
+    Compiles the .mlpackage once (via coremltools compile_model) into
+    ~/.cache/senko/coreml/<base>-<key>.mlmodelc using an atomic
+    temp-dir install. Raises on failure (caller falls back).
+    """
+    from coremltools.models.utils import compile_model
+    cache_dir = config.COREML_CACHE_DIR
+    os.makedirs(cache_dir, exist_ok=True)
+    if key is None:
+        key = _coreml_cache_key(src)
+    dest = os.path.join(cache_dir, f"{base}-{key}.mlmodelc")
+    marker = os.path.join(dest, '.senko-compiled-ok')
+    valid = os.path.isdir(dest) and os.path.isfile(marker) and os.path.isfile(os.path.join(dest, 'coremldata.bin'))
+    if not valid:
+        tmp = tempfile.mkdtemp(prefix='.compile-', dir=cache_dir)
+        try:
+            tmp_model = os.path.join(tmp, os.path.basename(dest))
+            with suppress_stdout_stderr():
+                compile_model(src, tmp_model)
+            with open(os.path.join(tmp_model, '.senko-compiled-ok'), 'w') as f:
+                f.write('ok\n')
+            try:
+                os.replace(tmp_model, dest)
+            except OSError:
+                # Another process may have installed it first, or a
+                # stale incomplete copy sits at dest. Prefer a valid
+                # cached copy; otherwise clear dest and install ours.
+                if not (os.path.isdir(dest) and os.path.isfile(os.path.join(dest, '.senko-compiled-ok'))):
+                    shutil.rmtree(dest, ignore_errors=True)
+                    shutil.move(tmp_model, dest)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return dest
+
 def _load_embeddings_coreml(quiet):
     """Load the CAM++ CoreML embeddings model.
 
@@ -79,68 +138,56 @@ def _load_embeddings_coreml(quiet):
     compiled artifact produces bit-identical predictions (verified).
 
     Preference order:
-      1. Pre-compiled artifact shipped in the package
-         (models/camplusplus_batch16-<key>.mlmodelc, same pattern as
-         the shipped VAD .mlmodelc). The <key> is the content hash of
-         the .mlpackage, so a shipped copy is only ever used when it
-         was compiled from the exact package on disk -- a retrained
-         model automatically misses this path.
-      2. Per-machine cache: compile the .mlpackage once into
-         ~/.cache/senko/coreml/<base>-<key>.mlmodelc and reuse it.
-      3. Stock MLModel(.mlpackage) load.
-    Any failure falls through to the next option. Set
-    SENKO_DISABLE_COREML_CACHE=1 to always use option 3.
+      1. Swift bridge (libembeddings_coreml) + pre-compiled artifact
+         shipped in the package
+         (models/camplusplus_batch16-<key>.mlmodelc). The <key> is the
+         content hash of the .mlpackage, so a shipped copy is only
+         ever used when compiled from the exact package on disk.
+      2. Swift bridge + per-machine cache artifact (compiled once
+         into ~/.cache/senko/coreml/<base>-<key>.mlmodelc).
+      3. coremltools CompiledMLModel on the per-machine cache artifact
+         (when the Swift lib is unavailable).
+      4. Stock MLModel(.mlpackage) load.
+    Any failure falls through to the next option. Switches:
+    SENKO_DISABLE_COREML_CACHE=1 forces option 4;
+    SENKO_DISABLE_SWIFT_EMBEDDINGS=1 skips the Swift bridge.
     """
-    import coremltools as ct
     src = config.EMBEDDINGS_COREML_PATH
     if os.environ.get('SENKO_DISABLE_COREML_CACHE'):
+        import coremltools as ct
         with suppress_stdout_stderr():
             return ct.models.MLModel(src)
     try:
         key = _coreml_cache_key(src)
     except Exception:
         key = None
+    base = os.path.basename(src.rstrip('/')).replace('.mlpackage', '')
+    candidates = []
     if key is not None:
-        # 1. Shipped pre-compiled artifact
         shipped = os.path.join(str(config.MODELS), f"camplusplus_batch16-{key}.mlmodelc")
         if os.path.isfile(os.path.join(shipped, 'coremldata.bin')):
-            model = _try_load_compiled(ct, shipped)
-            if model is not None:
-                return model
+            candidates.append(shipped)
+        cache_dest = os.path.join(str(config.COREML_CACHE_DIR), f"{base}-{key}.mlmodelc")
+        if os.path.isdir(cache_dest) and os.path.isfile(os.path.join(cache_dest, '.senko-compiled-ok')) and os.path.isfile(os.path.join(cache_dest, 'coremldata.bin')):
+            candidates.append(cache_dest)
+    for cand in candidates:
+        model = _try_load_swift_embeddings(cand, quiet)
+        if model is not None:
+            return model
     try:
-        from coremltools.models.utils import compile_model
-        cache_dir = config.COREML_CACHE_DIR
-        os.makedirs(cache_dir, exist_ok=True)
-        base = os.path.basename(src.rstrip('/')).replace('.mlpackage', '')
-        if key is None:
-            key = _coreml_cache_key(src)
-        dest = os.path.join(cache_dir, f"{base}-{key}.mlmodelc")
-        marker = os.path.join(dest, '.senko-compiled-ok')
-        valid = os.path.isdir(dest) and os.path.isfile(marker) and os.path.isfile(os.path.join(dest, 'coremldata.bin'))
-        if not valid:
-            tmp = tempfile.mkdtemp(prefix='.compile-', dir=cache_dir)
-            try:
-                tmp_model = os.path.join(tmp, os.path.basename(dest))
-                with suppress_stdout_stderr():
-                    compile_model(src, tmp_model)
-                with open(os.path.join(tmp_model, '.senko-compiled-ok'), 'w') as f:
-                    f.write('ok\n')
-                try:
-                    os.replace(tmp_model, dest)
-                except OSError:
-                    # Another process may have installed it first, or a
-                    # stale incomplete copy sits at dest. Prefer a valid
-                    # cached copy; otherwise clear dest and install ours.
-                    if not (os.path.isdir(dest) and os.path.isfile(os.path.join(dest, '.senko-compiled-ok'))):
-                        shutil.rmtree(dest, ignore_errors=True)
-                        shutil.move(tmp_model, dest)
-            finally:
-                shutil.rmtree(tmp, ignore_errors=True)
-        with suppress_stdout_stderr():
-            return ct.models.CompiledMLModel(dest)
+        dest = _ensure_compiled_cache(src, key, base)
+        model = _try_load_swift_embeddings(dest, quiet)
+        if model is not None:
+            return model
+        import coremltools as ct
+        model = _try_load_compiled(ct, dest)
+        if model is not None:
+            return model
+        raise RuntimeError("compiled embeddings artifact failed to load")
     except Exception:
         if not quiet:
             print("Warning: compiled-CoreML cache unavailable; loading .mlpackage directly (slower).")
+        import coremltools as ct
         with suppress_stdout_stderr():
             return ct.models.MLModel(src)
 

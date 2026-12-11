@@ -19,6 +19,11 @@ if(APPLE)
     add_subdirectory(senko/vad_coreml)
 endif()
 
+# libembeddings_coreml
+if(APPLE)
+    add_subdirectory(senko/embeddings_coreml)
+endif()
+
 # Only install in wheel builds (skip editable and sdist)
 if(SKBUILD_STATE STREQUAL "wheel")
     install(DIRECTORY models DESTINATION senko)

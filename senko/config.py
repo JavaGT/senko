@@ -34,11 +34,13 @@ if IS_DEV_MODE:
     # The compiled library is in the build directory.
     FBANK_LIB_PATH = str(BUILD_DIR / FBANK_LIB_FILENAME)
     VAD_COREML_LIB_PATH = str(BUILD_DIR / 'libvad_coreml.dylib')
+    EMBEDDINGS_COREML_LIB_PATH = str(BUILD_DIR / 'libembeddings_coreml.dylib')
 else:
     # In a standard installation, 'models' and the library are installed alongside the Python files
     MODELS = PACKAGE_DIR / 'models'
     FBANK_LIB_PATH = str(PACKAGE_DIR / FBANK_LIB_FILENAME)
     VAD_COREML_LIB_PATH = str(PACKAGE_DIR / 'libvad_coreml.dylib')
+    EMBEDDINGS_COREML_LIB_PATH = str(PACKAGE_DIR / 'libembeddings_coreml.dylib')
 
 # The YAML configuration files are always part of the source tree, so we can safely locate them relative to the package source path
 CLUSTER = PACKAGE_DIR / 'cluster'
