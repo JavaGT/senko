@@ -1,11 +1,13 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 #include "feature_computer.h"
 
 struct FbankResult {
-    std::vector<float> features;
+    std::unique_ptr<float[]> features;
+    size_t features_size = 0;
     std::vector<size_t> frames_per_subsegment;
     std::vector<size_t> subsegment_offsets;
 };

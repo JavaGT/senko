@@ -11,7 +11,7 @@
 class FeatureComputer {
 public:
     FeatureComputer();
-    Feature compute_feature(std::span<float> wav_span);
+    Feature compute_feature(std::span<const float> wav_span);
 
 private:
     FbankOptions opts;

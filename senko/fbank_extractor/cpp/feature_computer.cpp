@@ -29,14 +29,14 @@ FeatureComputer::FeatureComputer()
     fbank_computer = FbankComputer(opts);
 }
 
-Feature FeatureComputer::compute_feature(std::span<float> wav_span) {
+Feature FeatureComputer::compute_feature(std::span<const float> wav_span) {
     // Pad waveform if shorter than window size
     const size_t min_length = 400;
     std::vector<float> padded_wav;
     if (wav_span.size() < min_length) {
         padded_wav.resize(min_length, 0.0f);
         std::copy(wav_span.begin(), wav_span.end(), padded_wav.begin());
-        wav_span = std::span<float>(padded_wav);
+        wav_span = std::span<const float>(padded_wav);
     }
 
     auto feat = fbank_computer.compute_feature(wav_span);

@@ -297,6 +297,14 @@ public:
         return true;
     }
 
+    std::span<const float> span_at(size_t start_frame, size_t frame_count) const {
+        if (start_frame >= num_samples_) {
+            return {};
+        }
+        const size_t available = num_samples_ - start_frame;
+        return std::span<const float>(samples_ + start_frame, std::min(frame_count, available));
+    }
+
 private:
     const float* samples_ = nullptr;
     size_t num_samples_ = 0;
@@ -338,25 +346,22 @@ static FbankResult extract_features_impl(FeatureComputer& fc,
             }
 
             const size_t min_len = 400;
-            std::span<float> wav_span;
+            std::span<const float> wav_span;
+            std::span<const float> src_span;
 
-            if (sample_len < min_len) {
+            if constexpr (requires { audio_reader.span_at(sample_start, sample_len); }) {
+                src_span = audio_reader.span_at(sample_start, sample_len);
+            } else if (audio_reader.read_samples(sample_start, sample_len, segment_buffer)) {
+                src_span = segment_buffer;
+            }
+
+            if (src_span.size() < min_len) {
                 if (padded_buffer.size() < min_len) padded_buffer.resize(min_len, 0.f);
                 std::fill(padded_buffer.begin(), padded_buffer.begin() + min_len, 0.f);
-                if (sample_len > 0 && audio_reader.read_samples(sample_start, sample_len, segment_buffer)) {
-                    std::copy(segment_buffer.begin(),
-                              segment_buffer.begin() + static_cast<long long>(sample_len),
-                              padded_buffer.begin());
-                }
+                std::copy(src_span.begin(), src_span.end(), padded_buffer.begin());
                 wav_span = std::span<float>(padded_buffer.data(), min_len);
             } else {
-                if (audio_reader.read_samples(sample_start, sample_len, segment_buffer)) {
-                    wav_span = std::span<float>(segment_buffer.data(), sample_len);
-                } else {
-                    if (padded_buffer.size() < min_len) padded_buffer.resize(min_len, 0.f);
-                    std::fill(padded_buffer.begin(), padded_buffer.begin() + min_len, 0.f);
-                    wav_span = std::span<float>(padded_buffer.data(), min_len);
-                }
+                wav_span = src_span;
             }
 
             auto feat2d = fc.compute_feature(wav_span);
@@ -387,9 +392,13 @@ static FbankResult extract_features_impl(FeatureComputer& fc,
     }
 
     const size_t used_size = global_offset.load();
-    std::vector<float> big_features(big_storage.get(), big_storage.get() + used_size);
 
-    return {big_features, frames_per_subsegment, subsegment_offsets};
+    FbankResult result;
+    result.features = std::move(big_storage);
+    result.features_size = used_size;
+    result.frames_per_subsegment = std::move(frames_per_subsegment);
+    result.subsegment_offsets = std::move(subsegment_offsets);
+    return result;
 }
 
 }  // namespace
@@ -399,7 +408,7 @@ FbankExtractor::FbankExtractor() {}
 FbankResult FbankExtractor::extract_features(const std::string& wav_path, const std::vector<std::pair<float, float>>& subsegments) {
     WavStreamReader wav_reader(wav_path);
     if (!wav_reader.valid()) {
-        return {{}, {}, {}};
+        return {};
     }
     return extract_features_impl(feature_computer_, wav_reader, subsegments);
 }

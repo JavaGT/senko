@@ -20,7 +20,7 @@ FbankComputer::FbankComputer(const FbankOptions &opts) : opts_(opts),
     mel_bank_processor_.init_mel_bins(opts.frame_opts.sample_freq, padded_window_length);
 }
 
-Feature FbankComputer::compute_feature(std::span<float> float_wav_data) {
+Feature FbankComputer::compute_feature(std::span<const float> float_wav_data) {
     int frame_length = opts_.compute_window_size();
     int frame_shift = opts_.compute_window_shift();
     int fft_n = round_up_to_nearest_power_of_two(frame_length);

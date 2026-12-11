@@ -1,6 +1,7 @@
 #include "fbank_interface.h"
 #include "fbank_extractor.h"
 
+#include <utility>
 #include <vector>
 #include <cstring>
 
@@ -15,11 +16,13 @@ extern "C" {
         return subsegments;
     }
 
-    static FbankFeatures build_feature_result(const FbankResult& result, size_t num_subsegments) {
+    static FbankFeatures build_feature_result(FbankResult result, size_t num_subsegments) {
         FbankFeatures features;
 
-        features.data = new float[result.features.size()];
-        std::memcpy(features.data, result.features.data(), result.features.size() * sizeof(float));
+        features.data = result.features.release();
+        if (!features.data) {
+            features.data = new float[0];
+        }
 
         features.frames_per_subsegment = new size_t[result.frames_per_subsegment.size()];
         std::memcpy(features.frames_per_subsegment, result.frames_per_subsegment.data(),
@@ -58,7 +61,7 @@ extern "C" {
         auto* extractor = reinterpret_cast<FbankExtractor*>(handle);
         auto subsegments = build_subsegments(subsegments_array, num_subsegments);
         auto result = extractor->extract_features(wav_path, subsegments);
-        return build_feature_result(result, num_subsegments);
+        return build_feature_result(std::move(result), num_subsegments);
     }
 
     FbankFeatures extract_fbank_features_from_memory(FbankExtractorHandle handle,
@@ -69,7 +72,7 @@ extern "C" {
         auto* extractor = reinterpret_cast<FbankExtractor*>(handle);
         auto subsegments = build_subsegments(subsegments_array, num_subsegments);
         auto result = extractor->extract_features_from_memory(samples, num_samples, subsegments);
-        return build_feature_result(result, num_subsegments);
+        return build_feature_result(std::move(result), num_subsegments);
     }
 
     void free_fbank_features(FbankFeatures* features) {

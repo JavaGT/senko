@@ -48,9 +48,9 @@ void custom_fft(const std::vector<int> &bit_rev_index,
         int step = n / (hs * 2);
         for (int i = 0; i < n; i += hs * 2) {
             for (int j = i, k = 0; j < i + hs; ++j, k += step) {
-                float cos_value = sin_tbl[(n / 4 - k + n / 2) % (n / 2)];
+                float cos_value = sin_tbl[(n / 4 - k + n / 2) & (n / 2 - 1)];
                 if (k >= n / 4) cos_value = -cos_value;
-                float sin_value = sin_tbl[k % (n / 2)];
+                float sin_value = sin_tbl[k];
                 std::complex<float> t = std::complex<float>(-cos_value, sin_value) * data[j + hs];
                 data[j + hs] = data[j] - t;
                 data[j] += t;

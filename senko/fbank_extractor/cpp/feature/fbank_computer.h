@@ -19,7 +19,7 @@ public:
 
     explicit FbankComputer(const FbankOptions &opts);
 
-    Feature compute_feature(std::span<float> float_wav_data);
+    Feature compute_feature(std::span<const float> float_wav_data);
 
 private:
     FbankOptions opts_;
