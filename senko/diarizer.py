@@ -60,19 +60,36 @@ def _coreml_cache_key(mlpackage_path):
                     h.update(chunk)
     return h.hexdigest()[:16]
 
+def _try_load_compiled(ct, path):
+    """Load a compiled .mlmodelc via CompiledMLModel; None on any failure."""
+    try:
+        with suppress_stdout_stderr():
+            return ct.models.CompiledMLModel(path)
+    except Exception:
+        return None
+
 def _load_embeddings_coreml(quiet):
     """Load the CAM++ CoreML embeddings model.
 
     Stock behaviour (ct.models.MLModel on the .mlpackage) recompiles the
     model into a fresh temp directory on EVERY load (~4s on Apple
-    silicon). Instead, compile the .mlpackage once into a
-    content-keyed .mlmodelc under ~/.cache/senko/coreml and load that
-    with CompiledMLModel (~0.1s warm; the first-ever load on a machine
-    still pays the one-off CoreML runtime compile). The compiled
-    artifact produces bit-identical predictions (verified).
+    silicon). Instead, load a compiled .mlmodelc (~0.1s warm; the
+    first-ever load of a given artifact on a machine still pays the
+    one-off CoreML runtime compile, ~4s, whoever compiled it). The
+    compiled artifact produces bit-identical predictions (verified).
 
-    Any failure in the cached path falls back to the stock MLModel
-    load. Set SENKO_DISABLE_COREML_CACHE=1 to always use the stock path.
+    Preference order:
+      1. Pre-compiled artifact shipped in the package
+         (models/camplusplus_batch16-<key>.mlmodelc, same pattern as
+         the shipped VAD .mlmodelc). The <key> is the content hash of
+         the .mlpackage, so a shipped copy is only ever used when it
+         was compiled from the exact package on disk -- a retrained
+         model automatically misses this path.
+      2. Per-machine cache: compile the .mlpackage once into
+         ~/.cache/senko/coreml/<base>-<key>.mlmodelc and reuse it.
+      3. Stock MLModel(.mlpackage) load.
+    Any failure falls through to the next option. Set
+    SENKO_DISABLE_COREML_CACHE=1 to always use option 3.
     """
     import coremltools as ct
     src = config.EMBEDDINGS_COREML_PATH
@@ -80,11 +97,24 @@ def _load_embeddings_coreml(quiet):
         with suppress_stdout_stderr():
             return ct.models.MLModel(src)
     try:
+        key = _coreml_cache_key(src)
+    except Exception:
+        key = None
+    if key is not None:
+        # 1. Shipped pre-compiled artifact
+        shipped = os.path.join(str(config.MODELS), f"camplusplus_batch16-{key}.mlmodelc")
+        if os.path.isfile(os.path.join(shipped, 'coremldata.bin')):
+            model = _try_load_compiled(ct, shipped)
+            if model is not None:
+                return model
+    try:
         from coremltools.models.utils import compile_model
         cache_dir = config.COREML_CACHE_DIR
         os.makedirs(cache_dir, exist_ok=True)
         base = os.path.basename(src.rstrip('/')).replace('.mlpackage', '')
-        dest = os.path.join(cache_dir, f"{base}-{_coreml_cache_key(src)}.mlmodelc")
+        if key is None:
+            key = _coreml_cache_key(src)
+        dest = os.path.join(cache_dir, f"{base}-{key}.mlmodelc")
         marker = os.path.join(dest, '.senko-compiled-ok')
         valid = os.path.isdir(dest) and os.path.isfile(marker) and os.path.isfile(os.path.join(dest, 'coremldata.bin'))
         if not valid:
