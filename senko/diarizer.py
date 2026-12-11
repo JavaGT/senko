@@ -68,7 +68,13 @@ class Diarizer:
         # Determine VAD model type based on parameter or auto-selection
         self.vad_model_type = ('pyannote' if self.device in ['cuda', 'coreml'] else 'silero') if vad == 'auto' else vad.lower()
 
-        # If pyannote, check if it's actually available
+        self._clustering_arg = clustering
+        self._mer_cos = mer_cos
+        self._loaded = False
+
+    def _ensure_loaded(self):
+        if self._loaded:
+            return
         if self.vad_model_type == 'pyannote' and self.device != 'coreml':
             try:
                 import pyannote.audio
@@ -224,7 +230,7 @@ class Diarizer:
                 self.embeddings_model.to(self.torch_device)
 
         # Warm up embedding model
-        if warmup:
+        if self._warmup:
             with timed_operation("Warming up embedding model .....", self.quiet):
                 if self.device == 'coreml':
                     for i in range(1):
@@ -244,9 +250,9 @@ class Diarizer:
             self.spectral_config = yaml.safe_load(spectral_yaml)
             self.umap_hdbscan_config = yaml.safe_load(umap_hdbscan_yaml)
 
-            if mer_cos is not None:
-                self.spectral_config['cluster']['args']['mer_cos'] = mer_cos
-                self.umap_hdbscan_config['cluster']['args']['mer_cos'] = mer_cos
+            if self._mer_cos is not None:
+                self.spectral_config['cluster']['args']['mer_cos'] = self._mer_cos
+                self.umap_hdbscan_config['cluster']['args']['mer_cos'] = self._mer_cos
 
             # Determine clustering location based on parameter or auto-selection
             if self.device != 'cuda':
@@ -255,24 +261,24 @@ class Diarizer:
             else:
                 # Windows builds don't ship RAPIDS; always fall back to CPU clustering.
                 if config.WINDOWS:
-                    if clustering.lower() == 'gpu':
+                    if self._clustering_arg.lower() == 'gpu':
                         self._print("Warning: GPU clustering requested on Windows, but RAPIDS is not installed. Falling back to CPU clustering.")
                     use_gpu_clustering = False
                 else:
                     # CUDA devices can choose between GPU and CPU clustering
                     cuda_compute_capable = torch.cuda.get_device_capability()[0] >= 7
-                    if clustering == 'auto':
+                    if self._clustering_arg == 'auto':
                         use_gpu_clustering = cuda_compute_capable
-                    elif clustering.lower() == 'gpu':
+                    elif self._clustering_arg.lower() == 'gpu':
                         if cuda_compute_capable:
                             use_gpu_clustering = True
                         else:
                             self._print("Warning: GPU clustering requested but CUDA compute capability < 7.0. Falling back to CPU clustering.")
                             use_gpu_clustering = False
-                    elif clustering.lower() == 'cpu':
+                    elif self._clustering_arg.lower() == 'cpu':
                         use_gpu_clustering = False
                     else:
-                        raise ValueError(f"Invalid clustering type: {clustering}. Must be 'auto', 'gpu', or 'cpu'")
+                        raise ValueError(f"Invalid clustering type: {self._clustering_arg}. Must be 'auto', 'gpu', or 'cpu'")
 
             if use_gpu_clustering:
                 try:
@@ -290,88 +296,25 @@ class Diarizer:
             self.umap_hdbscan_cluster = ClusteringClass(**self.umap_hdbscan_config['cluster']['args'])
 
         self._print(f'Using {self.clustering_location.upper()} clustering')
+        self._loaded = True
 
     def __del__(self):
         if hasattr(self, 'fbank_extractor') and self.fbank_extractor:
             self.lib.destroy_fbank_extractor(self.fbank_extractor)
 
     def diarize(self, wav_path, accurate=None, generate_colors=False):
-        self._timing_stats = {}
-        total_start = time.time()
-
-        # Print filename
-        self._print(f"\n    \033[38;2;120;167;214m{os.path.basename(wav_path)}\033[0m")
-
-        # Verify correct format (16kHz mono 16-bit WAV)
         with wave.open(wav_path, 'rb') as wav_file:
             self._validate_wav_file(wav_file, wav_path)
-
-        # VAD (voice activity detection)
-        vad_segments = self._perform_vad(wav_path)
-
-        if os.getenv("DUMP_VAD"):
-            print(f"\n    VAD segments ({len(vad_segments)}):")
-            if vad_segments:
-                for start, end in vad_segments:
-                    print(f"    - {start:.3f} -> {end:.3f}")
-            else:
-                print("    (none)")
-
-        if not vad_segments:
-            self._print(colored("\n    No speakers detected in the audio!\n", 'yellow'))
-            return None
-
-        # Generate subsegments
-        subsegments = self._generate_subsegments(vad_segments, accurate)
-
-        # Extract Fbank feature for each subsegment
-        features_flat, frames_per_subsegment, subsegment_offsets, feature_dim = self._extract_fbank_features(wav_path, subsegments)
-
-        # Convert subsegment_offsets to integers for slicing
-        subsegment_offsets = [int(offset) for offset in subsegment_offsets]
-
-        # Generate CAM++ speaker embedding for each subsegment feature
-        embeddings = self._generate_embeddings(features_flat, frames_per_subsegment, subsegment_offsets, feature_dim)
-
-        # Cluster speaker embeddings
-        raw_segments, merged_segments, centroids = self._perform_clustering(embeddings, subsegments)
-
-        # Print diarization time
-        total_time = round(time.time() - total_start, 2)
-        self._timing_stats["total_time"] = total_time
-        self._print(colored(f"\n    Total diarization time: ", 'light_cyan'), end="")
-        self._print(f"{total_time:.2f}s\n")
-
-        # Calculate unique speaker counts
-        raw_speakers_detected = len(set(segment['speaker'] for segment in raw_segments))
-        merged_speakers_detected = len(set(segment['speaker'] for segment in merged_segments))
-
-        # Output dictionary
-        result = {
-            "raw_segments": raw_segments,
-            "raw_speakers_detected": raw_speakers_detected,
-            "merged_speakers_detected": merged_speakers_detected,
-            "merged_segments": merged_segments,
-            "speaker_centroids": centroids,
-            "timing_stats": self._timing_stats,
-            "vad": vad_segments,
-        }
-
-        # Generate 10 speaker color sets (if requested)
-        if generate_colors:
-            from .colors import generate_speaker_colors
-            speaker_color_sets = {}
-            for i in range(10):
-                speaker_color_sets[str(i)] = generate_speaker_colors(merged_segments, i)
-            result["speaker_color_sets"] = speaker_color_sets
-
-        return result
+            raw = wav_file.readframes(wav_file.getnframes())
+        samples = np.frombuffer(raw, dtype='<i2')
+        return self.diarize_samples(samples, sample_rate=16000, accurate=accurate, generate_colors=generate_colors, source_name=os.path.basename(wav_path))
 
     def diarize_samples(self, samples, sample_rate=16000, accurate=None, generate_colors=False, source_name="<memory>"):
         self._timing_stats = {}
         total_start = time.time()
 
         audio = self._normalize_audio_samples(samples, sample_rate)
+        self._ensure_loaded()
         self._print(f"\n    \033[38;2;120;167;214m{source_name}\033[0m")
 
         vad_segments = self._perform_vad(audio)
@@ -753,6 +696,7 @@ class Diarizer:
 
     @time_method('clustering_time', 'Clustering', last=True)
     def _perform_clustering(self, embeddings, subsegments):
+        self._ensure_loaded()
         wav_length = subsegments[-1][1]  # Using last segment's end time
 
         with suppress_stdout_stderr():
