@@ -56,6 +56,9 @@ Senko is also available on [PyPI](https://pypi.org/project/senko/), thanks to [@
 
 For setting up Senko for development, see [`DEV_SETUP.md`](DEV_SETUP.md).
 
+## Performance (this fork)
+This fork carries extensive cold-load and hot-path optimizations (precompiled CoreML model generated at wheel-build time, lazy model/library loading, Swift embeddings bridge, single-read audio, vectorized clustering, platform-split wheels) plus a load-once resident worker (`senko-resident` / `Diarizer.diarize_many`). See [PERFORMANCE.md](PERFORMANCE.md) for measurements, verification, and rejected alternatives, and [LOADTIME-NOTES.md](LOADTIME-NOTES.md) for the original Admin-machine profile.
+
 ## Accuracy
 See the [evaluation](/evaluation) directory.
 
