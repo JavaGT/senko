@@ -1,6 +1,7 @@
 # Convert camplusplus_coreml.py into CoreML format
 # Batch size 16, 150 frames of 80 dim fbank features
 
+import sys
 import torch
 import coremltools as ct
 import numpy as np
@@ -67,6 +68,11 @@ def convert_campplus_to_coreml():
     output_path = "./tracing/camplusplus_batch16.mlpackage"
     coreml_model.save(output_path)
     print(f"\n✓ Saved CoreML model to: {output_path}")
+
+    if sys.platform == 'darwin':
+        from coremltools.models.utils import compile_model
+        compiled_path = compile_model(output_path, destination_path="./models/camplusplus_batch16.mlmodelc")
+        print(f"✓ Compiled CoreML model to: {compiled_path}")
 
     # Verify conversion accuracy against reference model
     print("\nVerifying conversion accuracy against reference model...")

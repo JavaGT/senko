@@ -57,16 +57,22 @@ PYANNOTE_SEGMENTATION_COREML_MODEL_PATH = str(MODELS / 'pyannote_segmentation.ml
 EMBEDDINGS_JIT_CUDA_MODEL_PATH = str(MODELS / 'camplusplus_traced_cuda_optimized.pt')
 EMBEDDINGS_PT_MODEL_PATH = str(MODELS / 'speech_campplus_sv_zh_en_16k-common_advanced/campplus_cn_en_common.pt')
 EMBEDDINGS_COREML_PATH = str(MODELS / 'camplusplus_batch16.mlpackage')
+EMBEDDINGS_COREML_COMPILED_PATH = str(MODELS / 'camplusplus_batch16.mlmodelc')
 
-# Numba compilation caching directory (~/.cache/senko/numba_cache)
-cache_dir = Path.home() / '.cache' / 'senko' / 'numba_cache'
-cache_dir.mkdir(parents=True, exist_ok=True)
-os.environ['NUMBA_CACHE_DIR'] = str(cache_dir)
+_numba_cache_ready = False
 
-# Patch numba.njit to enable disk caching for all decorated functions
-import numba
-_original_njit = numba.njit
-def cached_njit(*args, **kwargs):
-    kwargs['cache'] = True
-    return _original_njit(*args, **kwargs)
-numba.njit = cached_njit
+
+def ensure_numba_cache():
+    global _numba_cache_ready
+    if _numba_cache_ready:
+        return
+    _numba_cache_ready = True
+    cache_dir = Path.home() / '.cache' / 'senko' / 'numba_cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ['NUMBA_CACHE_DIR'] = str(cache_dir)
+    import numba
+    _original_njit = numba.njit
+    def cached_njit(*args, **kwargs):
+        kwargs['cache'] = True
+        return _original_njit(*args, **kwargs)
+    numba.njit = cached_njit

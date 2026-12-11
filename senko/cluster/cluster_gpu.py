@@ -9,8 +9,6 @@ install()
 import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.metrics.pairwise import cosine_similarity
-import umap
-import hdbscan
 
 class SpectralCluster:
     """A spectral clustering method using unnormalized Laplacian of affinity matrix.
@@ -118,6 +116,10 @@ class UmapHdbscan:
         self.metric = metric
 
     def __call__(self, X):
+        from ..config import ensure_numba_cache
+        ensure_numba_cache()
+        import umap
+        import hdbscan
         umap_X = umap.UMAP(
             n_neighbors=self.n_neighbors,
             min_dist=0.0,

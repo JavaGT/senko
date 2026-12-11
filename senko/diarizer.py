@@ -6,13 +6,11 @@ import yaml
 import time
 import wave
 import ctypes
-import psutil
 import warnings
 import numpy as np
 from termcolor import colored
 
 from . import config
-from .colors import generate_speaker_colors
 from .utils import time_method, suppress_stdout_stderr, timed_operation
 if not config.DARWIN:
     import torch
@@ -37,6 +35,10 @@ class Diarizer:
     def __init__(self, device='auto', vad='auto', clustering='auto', warmup=True, quiet=True, mer_cos=None):
 
         self.quiet = quiet
+        self._warmup = warmup
+        self._umap_warmed = False
+        if mer_cos is not None and not (0 < mer_cos <= 1):
+            raise ValueError("mer_cos must be > 0 and <= 1")
 
         ############
         ## Device ##
@@ -48,6 +50,7 @@ class Diarizer:
         else:
             self.torch_device = (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")) if device == 'auto' else torch.device(device)
             self.device = self.torch_device.type
+            import psutil
             self.logical_cores = psutil.cpu_count(logical=True)
 
         self._print(f"Using device: {self.device}")
@@ -197,7 +200,15 @@ class Diarizer:
             if self.device == 'coreml':
                 with suppress_stdout_stderr():
                     import coremltools as ct
-                    self.embeddings_model = ct.models.MLModel(config.EMBEDDINGS_COREML_PATH)
+                    self.embeddings_model = None
+                    if os.path.exists(config.EMBEDDINGS_COREML_COMPILED_PATH):
+                        try:
+                            from coremltools.models import CompiledMLModel
+                            self.embeddings_model = CompiledMLModel(config.EMBEDDINGS_COREML_COMPILED_PATH)
+                        except ImportError:
+                            self.embeddings_model = None
+                    if self.embeddings_model is None:
+                        self.embeddings_model = ct.models.MLModel(config.EMBEDDINGS_COREML_PATH)
                     self.coreml_fixed_frames = 150
                     self.coreml_batch_size = 16
             # CUDA
@@ -216,7 +227,7 @@ class Diarizer:
         if warmup:
             with timed_operation("Warming up embedding model .....", self.quiet):
                 if self.device == 'coreml':
-                    for i in range(64):
+                    for i in range(1):
                         dummy_input = np.random.randn(self.coreml_batch_size, self.coreml_fixed_frames, 80).astype(np.float32)
                         _ = self.embeddings_model.predict({'input_features': dummy_input})
                 else:
@@ -234,8 +245,6 @@ class Diarizer:
             self.umap_hdbscan_config = yaml.safe_load(umap_hdbscan_yaml)
 
             if mer_cos is not None:
-                if not (0 < mer_cos <= 1):
-                    raise ValueError("mer_cos must be > 0 and <= 1")
                 self.spectral_config['cluster']['args']['mer_cos'] = mer_cos
                 self.umap_hdbscan_config['cluster']['args']['mer_cos'] = mer_cos
 
@@ -281,13 +290,6 @@ class Diarizer:
             self.umap_hdbscan_cluster = ClusteringClass(**self.umap_hdbscan_config['cluster']['args'])
 
         self._print(f'Using {self.clustering_location.upper()} clustering')
-
-        # Warmup clustering objects
-        if warmup:
-            with timed_operation("Warming up clustering objects ...", self.quiet):
-                dummy_embeddings = np.random.randn(4250, 192).astype(np.float32)
-                with suppress_stdout_stderr():
-                    _ = self.umap_hdbscan_cluster(dummy_embeddings)
 
     def __del__(self):
         if hasattr(self, 'fbank_extractor') and self.fbank_extractor:
@@ -357,6 +359,7 @@ class Diarizer:
 
         # Generate 10 speaker color sets (if requested)
         if generate_colors:
+            from .colors import generate_speaker_colors
             speaker_color_sets = {}
             for i in range(10):
                 speaker_color_sets[str(i)] = generate_speaker_colors(merged_segments, i)
@@ -410,6 +413,7 @@ class Diarizer:
         }
 
         if generate_colors:
+            from .colors import generate_speaker_colors
             speaker_color_sets = {}
             for i in range(10):
                 speaker_color_sets[str(i)] = generate_speaker_colors(merged_segments, i)
@@ -709,45 +713,31 @@ class Diarizer:
     def _generate_embeddings_coreml(self, features_flat, frames_per_subsegment, subsegment_offsets, feature_dim):
         FIXED_FRAMES = self.coreml_fixed_frames  # 150
 
-        # Prepare features
-        processed_features = []
+        batch_size = self.coreml_batch_size
+        num_segments = len(frames_per_subsegment)
+        all_features = np.zeros((num_segments, FIXED_FRAMES, feature_dim), dtype=np.float32)
         for i, (frames, offset) in enumerate(zip(frames_per_subsegment, subsegment_offsets)):
             if frames == 0:
-                # Zero features for empty segments
-                features = np.zeros((FIXED_FRAMES, feature_dim), dtype=np.float32)
+                continue
+            num_floats = int(frames * feature_dim)
+            features = features_flat[offset:offset + num_floats].reshape(int(frames), int(feature_dim))
+            if frames <= FIXED_FRAMES:
+                all_features[i, :frames, :] = features
             else:
-                # Extract features for this subsegment
-                num_floats = int(frames * feature_dim)
-                features = features_flat[offset:offset + num_floats].reshape(int(frames), int(feature_dim))
-
-                # Prepare for fixed-size model
-                if frames <= FIXED_FRAMES:
-                    # Pad with zeros
-                    padded = np.zeros((FIXED_FRAMES, feature_dim), dtype=np.float32)
-                    padded[:frames, :] = features
-                    features = padded
-                else:
-                    # If longer than FIXED_FRAMES (should never happen, but in case): center crop
-                    start = (frames - FIXED_FRAMES) // 2
-                    features = features[start:start + FIXED_FRAMES, :]
-
-            processed_features.append(features)
-
-        # Convert to numpy array
-        all_features = np.array(processed_features)  # Shape: (num_segments, FIXED_FRAMES, 80)
+                start = (frames - FIXED_FRAMES) // 2
+                all_features[i] = features[start:start + FIXED_FRAMES, :]
 
         embeddings = []
 
-        # Process in batches
-        batch_size = self.coreml_batch_size
-        num_segments = len(processed_features)
         for i in range(0, num_segments, batch_size):
             end_idx = min(i + batch_size, num_segments)
             actual_batch_size = end_idx - i
 
-            # Create batch tensor (padded if necessary)
-            batch_features = np.zeros((batch_size, FIXED_FRAMES, feature_dim), dtype=np.float32)
-            batch_features[:actual_batch_size] = all_features[i:end_idx]
+            if actual_batch_size == batch_size:
+                batch_features = all_features[i:end_idx]
+            else:
+                batch_features = np.zeros((batch_size, FIXED_FRAMES, feature_dim), dtype=np.float32)
+                batch_features[:actual_batch_size] = all_features[i:end_idx]
 
             # Run batched CoreML inference
             output = self.embeddings_model.predict({'input_features': batch_features})
@@ -769,6 +759,9 @@ class Diarizer:
             if wav_length < 1200.0:                          # Use spectral clustering for short audio (< 20 min)
                 labels = self.spectral_cluster(embeddings)
             else:                                            # Use UMAP+HDBSCAN for longer audio
+                if self._warmup and not self._umap_warmed:
+                    self._umap_warmed = True
+                    _ = self.umap_hdbscan_cluster(np.random.randn(512, 192).astype(np.float32))
                 labels = self.umap_hdbscan_cluster(embeddings)
 
         # Normalize labels to consecutive integers starting from 0 (these will be incremented by 1 when creating final speaker IDs)
