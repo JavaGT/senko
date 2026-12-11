@@ -659,9 +659,7 @@ private func parseWavHeader(fd: Int32) throws -> WavInfo {
             dataType: .float32
         )
 
-        // Clear buffer first (important for reuse)
         let ptr = audioArray.dataPointer.assumingMemoryBound(to: Float.self)
-        memset(ptr, 0, chunkSize * MemoryLayout<Float>.size)
 
         // Copy audio data
         let copyCount = min(audioChunk.count, chunkSize)
@@ -674,6 +672,9 @@ private func parseWavHeader(fd: Int32) throws -> WavInfo {
                 vDSP_Length(1),
                 vDSP_Length(copyCount)
             )
+        }
+        if copyCount < chunkSize {
+            memset(ptr.advanced(by: copyCount), 0, (chunkSize - copyCount) * MemoryLayout<Float>.size)
         }
 
         // Create zero-copy feature provider
@@ -716,9 +717,7 @@ private func parseWavHeader(fd: Int32) throws -> WavInfo {
             dataType: .float32
         )
 
-        // Clear buffer first (important for reuse)
         let ptr = audioArray.dataPointer.assumingMemoryBound(to: Float.self)
-        memset(ptr, 0, chunkSize * MemoryLayout<Float>.size)
 
         // Borrow from the caller-owned waveform and only copy the current chunk
         let copyCount = min(chunk.sampleCount, chunkSize)
@@ -732,6 +731,9 @@ private func parseWavHeader(fd: Int32) throws -> WavInfo {
                 vDSP_Length(1),
                 vDSP_Length(copyCount)
             )
+        }
+        if copyCount < chunkSize {
+            memset(ptr.advanced(by: copyCount), 0, (chunkSize - copyCount) * MemoryLayout<Float>.size)
         }
 
         // Create zero-copy feature provider
@@ -764,179 +766,25 @@ private func parseWavHeader(fd: Int32) throws -> WavInfo {
     private func processSegmentsOptimized(_ segmentOutput: MLMultiArray, chunkOffset: Double) -> [VADSegment] {
         let frames = segmentOutput.shape[1].intValue
         let combinations = segmentOutput.shape[2].intValue
-
-        // Pre-allocate result array
-        var segments = Array(
-            repeating: Array(
-                repeating: Array(repeating: 0.0 as Float, count: combinations),
-                count: frames),
-            count: 1)
-
-        // Use direct memory access for better performance
         let ptr = segmentOutput.dataPointer.assumingMemoryBound(to: Float.self)
-
-        // Copy data in a cache-friendly manner
-        for f in 0..<frames {
-            segments[0][f].withUnsafeMutableBufferPointer { buffer in
-                vDSP_mmov(
-                    ptr.advanced(by: f * combinations),
-                    buffer.baseAddress!,
-                    vDSP_Length(combinations),
-                    1,
-                    vDSP_Length(combinations),
-                    1
-                )
-            }
-        }
-
-        // Apply powerset conversion
-        return powersetConversionOptimized(segments, chunkOffset: chunkOffset)
-    }
-
-    private func powersetConversionOptimized(_ segments: [[[Float]]], chunkOffset: Double) -> [VADSegment] {
-        let powerset: [[Int]] = [
-            [],        // 0: silence
-            [0],       // 1: speaker 0
-            [1],       // 2: speaker 1
-            [2],       // 3: speaker 2
-            [0, 1],    // 4: speakers 0 & 1
-            [0, 2],    // 5: speakers 0 & 2
-            [1, 2],    // 6: speakers 1 & 2
-        ]
-
-        let batchSize = segments.count
-        let numFrames = segments[0].count
-        let numSpeakers = 3
-
-        // Use ANE-aligned array for result
-        let binarizedArray = try? memoryOptimizer.createAlignedArray(
-            shape: [batchSize, numFrames, numSpeakers] as [NSNumber],
-            dataType: .float32
-        )
-
-        guard let binarizedArray = binarizedArray else {
-            // Fallback to regular array
-            return powersetConversionFallback(segments, chunkOffset: chunkOffset)
-        }
-
-        // Direct memory access
-        let ptr = binarizedArray.dataPointer.assumingMemoryBound(to: Float.self)
-
-        // Process all frames
-        for b in 0..<batchSize {
-            for f in 0..<numFrames {
-                let frame = segments[b][f]
-
-                // Find max using vDSP
-                var maxValue: Float = 0
-                var maxIndex: vDSP_Length = 0
-                frame.withUnsafeBufferPointer { buffer in
-                    vDSP_maxvi(buffer.baseAddress!, 1, &maxValue, &maxIndex, vDSP_Length(frame.count))
-                }
-
-                // Set speakers based on powerset
-                let baseIdx = (b * numFrames + f) * numSpeakers
-                for speaker in powerset[Int(maxIndex)] {
-                    ptr[baseIdx + speaker] = 1.0
-                }
-            }
-        }
-
-        // Convert to VAD segments (any speaker activity = speech)
-        var vadFrames = [Bool](repeating: false, count: numFrames)
-
-        for f in 0..<numFrames {
-            var hasActivity = false
-            for s in 0..<numSpeakers {
-                let idx = f * numSpeakers + s
-                if ptr[idx] > 0.5 {
-                    hasActivity = true
-                    break
-                }
-            }
-            vadFrames[f] = hasActivity
-        }
-
-        // Convert frames to time segments
         let frameStep = 0.016875  // From pyannote model
         var segments: [VADSegment] = []
         var inSpeech = false
         var segmentStart = 0.0
 
-        for (idx, isActive) in vadFrames.enumerated() {
-            let currentTime = chunkOffset + Double(idx) * frameStep
-
-            if isActive && !inSpeech {
-                inSpeech = true
-                segmentStart = currentTime
-            } else if !isActive && inSpeech {
-                inSpeech = false
-                segments.append(VADSegment(start: segmentStart, end: currentTime))
-            }
-        }
-
-        // Close final segment if needed
-        if inSpeech {
-            let endTime = chunkOffset + Double(numFrames) * frameStep
-            segments.append(VADSegment(start: segmentStart, end: endTime))
-        }
-
-        return segments
-    }
-
-    private func powersetConversionFallback(_ segments: [[[Float]]], chunkOffset: Double) -> [VADSegment] {
-        // Original implementation as fallback
-        let powerset: [[Int]] = [
-            [],
-            [0],
-            [1],
-            [2],
-            [0, 1],
-            [0, 2],
-            [1, 2],
-        ]
-
-        let batchSize = segments.count
-        let numFrames = segments[0].count
-        let numSpeakers = 3
-
-        var binarized = Array(
-            repeating: Array(
-                repeating: Array(repeating: 0.0 as Float, count: numSpeakers),
-                count: numFrames
-            ),
-            count: batchSize
-        )
-
-        for b in 0..<batchSize {
-            for f in 0..<numFrames {
-                let frame = segments[b][f]
-
-                guard let bestIdx = frame.indices.max(by: { frame[$0] < frame[$1] }) else {
-                    continue
-                }
-
-                for speaker in powerset[bestIdx] {
-                    binarized[b][f][speaker] = 1.0
+        for f in 0..<frames {
+            let base = f * combinations
+            var maxIndex = 0
+            var maxValue = ptr[base]
+            for c in 1..<combinations {
+                let v = ptr[base + c]
+                if v > maxValue {
+                    maxValue = v
+                    maxIndex = c
                 }
             }
-        }
-
-        // Convert to VAD
-        var vadFrames = [Bool](repeating: false, count: numFrames)
-        for f in 0..<numFrames {
-            vadFrames[f] = binarized[0][f].contains { $0 > 0.5 }
-        }
-
-        // Convert to time segments
-        let frameStep = 0.016875
-        var segments: [VADSegment] = []
-        var inSpeech = false
-        var segmentStart = 0.0
-
-        for (idx, isActive) in vadFrames.enumerated() {
-            let currentTime = chunkOffset + Double(idx) * frameStep
-
+            let isActive = maxIndex != 0
+            let currentTime = chunkOffset + Double(f) * frameStep
             if isActive && !inSpeech {
                 inSpeech = true
                 segmentStart = currentTime
@@ -947,7 +795,7 @@ private func parseWavHeader(fd: Int32) throws -> WavInfo {
         }
 
         if inSpeech {
-            let endTime = chunkOffset + Double(numFrames) * frameStep
+            let endTime = chunkOffset + Double(frames) * frameStep
             segments.append(VADSegment(start: segmentStart, end: endTime))
         }
 
@@ -1082,6 +930,8 @@ public func vad_destroy(_ processorPtr: UnsafeMutableRawPointer) {
 
 public class EmbeddingsProcessor {
     private var model: MLModel?
+    private var pooledInput: MLMultiArray?
+    private var pooledProvider: MLDictionaryFeatureProvider?
     private let lock = NSLock()
 
     func loadModel(at path: String) -> Bool {
@@ -1089,6 +939,10 @@ public class EmbeddingsProcessor {
         config.computeUnits = .cpuAndNeuralEngine
         do {
             model = try MLModel(contentsOf: URL(fileURLWithPath: path), configuration: config)
+            let shape: [NSNumber] = [NSNumber(value: 16), NSNumber(value: 150), NSNumber(value: 80)]
+            let input = try MLMultiArray(shape: shape, dataType: .float32)
+            pooledInput = input
+            pooledProvider = try MLDictionaryFeatureProvider(dictionary: ["input_features": input])
             return true
         } catch {
             print("Error loading embeddings model: \(error)")
@@ -1097,14 +951,11 @@ public class EmbeddingsProcessor {
     }
 
     func predictBatch16(_ inputPtr: UnsafePointer<Float>, _ outputPtr: UnsafeMutablePointer<Float>) -> Bool {
-        guard let model = model else { return false }
+        guard let model = model, let pooledInput = pooledInput, let provider = pooledProvider else { return false }
         lock.lock()
         defer { lock.unlock() }
         do {
-            let shape: [NSNumber] = [NSNumber(value: 16), NSNumber(value: 150), NSNumber(value: 80)]
-            let inputArray = try MLMultiArray(shape: shape, dataType: .float32)
-            inputArray.dataPointer.copyMemory(from: UnsafeRawPointer(inputPtr), byteCount: 16 * 150 * 80 * MemoryLayout<Float>.size)
-            let provider = try MLDictionaryFeatureProvider(dictionary: ["input_features": inputArray])
+            pooledInput.dataPointer.copyMemory(from: UnsafeRawPointer(inputPtr), byteCount: 16 * 150 * 80 * MemoryLayout<Float>.size)
             let output = try model.prediction(from: provider)
             guard let outArray = output.featureValue(for: "embeddings")?.multiArrayValue else { return false }
             UnsafeMutableRawPointer(outputPtr).copyMemory(from: UnsafeRawPointer(outArray.dataPointer), byteCount: 16 * 192 * MemoryLayout<Float>.size)
