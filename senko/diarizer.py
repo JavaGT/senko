@@ -340,6 +340,18 @@ class Diarizer:
         samples = np.frombuffer(raw, dtype='<i2')
         return self.diarize_samples(samples, sample_rate=16000, accurate=accurate, generate_colors=generate_colors, source_name=os.path.basename(wav_path))
 
+    def diarize_many(self, wav_paths, generate_colors=False):
+        """Diarize several files with this Diarizer.
+
+        The lazy model load is paid once (at the first file, or earlier
+        via _ensure_loaded()); each file then costs only its inference
+        time. Returns a list of per-file diarize() results in input
+        order (None where no speakers were detected). Exceptions (e.g.
+        AudioFormatError) propagate, aborting the batch; use
+        senko.resident for per-file error isolation.
+        """
+        return [self.diarize(path, generate_colors=generate_colors) for path in wav_paths]
+
     def diarize_samples(self, samples, sample_rate=16000, accurate=None, generate_colors=False, source_name="<memory>"):
         self._timing_stats = {}
         total_start = time.time()
