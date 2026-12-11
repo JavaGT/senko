@@ -172,17 +172,49 @@ library (and its numba JIT) is never loaded for them — except that
 warmup fit, so a first long-audio call is fast. `warmup=False` (bench
 resident, batch CLI) never touches UMAP on short audio.
 
+## Addendum 2: Swift embeddings loader (commit `af55085`)
+
+The remaining ~0.7 s `import coremltools` per process is now avoided on
+macOS. A new Swift bridge (`senko/embeddings_coreml/`,
+`libembeddings_coreml.dylib`, built by CMake exactly like the VAD
+bridge) loads a compiled `.mlmodelc` and runs batched prediction over
+a small C ABI; `senko/embeddings_coreml.py` wraps it in a
+coremltools-compatible `predict({"input_features": …})` surface. The
+cache key reads the coremltools version via `importlib.metadata`
+(value unchanged — shipped artifact name still matches, verified), so
+the whole Swift path runs with coremltools never imported.
+
+Preference order is now: Swift+shipped artifact → Swift+per-machine
+cache → coremltools `CompiledMLModel` → stock `MLModel`.
+`SENKO_DISABLE_SWIFT_EMBEDDINGS=1` skips the bridge.
+
+Measured (M1, fresh processes): `ensure_loaded()` 0.14 s total with
+`coremltools` absent from `sys.modules`; resident ready `load_s`
+0.82 s → **0.14 s**; cold single-file total ~1.2 s → **~0.9 s**
+(first diarize 1.03 s → 0.80 s median). Honest sizing: the net saving
+is ~0.25 s, not the full 0.7 s standalone coremltools import — the
+first CoreML-framework touch in a process (dyld + framework init,
+~0.5 s when embeddings is the first touch) lands somewhere regardless;
+in the Diarizer flow the VAD bridge touches CoreML first at
+construction, after which the embeddings Swift load is ~0.1 s.
+Fallbacks verified by type: `SENKO_DISABLE_SWIFT_EMBEDDINGS=1` →
+`CompiledMLModel` (correct output); `SENKO_DISABLE_COREML_CACHE=1` →
+stock `MLModel`. Swift predictions bit-identical to coremltools and
+stock (max diff 0.0); diarization payloads identical to the
+pre-Swift patched runs on both bench clips (4 runs, warmup on/off).
+
 ## Remaining bottlenecks / next avenues
 
 - First-ever per-machine CoreML runtime compile (~4.2 s) remains, for
   the reason in the addendum. It is now a once-per-machine cost either
   way (shipped artifact + OS cache).
-- `import coremltools` (~0.7 s) is paid on every embeddings load. A
-  Swift/ctypes loader like the VAD path could avoid it, at the cost of
-  a new native surface — not attempted.
 - First spectral diarize pays the sklearn import (~0.6 s) once; short
   clips still need KMeans, so this only moved from construct to first
-  use.
+  use. (A numpy-only KMeans could remove it, but risks changing
+  clustering numerics — not attempted.)
+- `warmup=True` construct is now dominated by the UMAP warmup import +
+  fit (~1.6 s). That is deliberate (first long-audio call stays fast);
+  batch/resident callers should use `warmup=False` + `ensure_loaded()`.
 - Building the clone fresh (new venv, new numba version) pays one-off
   numba JIT caches (~10–60 s first construct observed while pinning
   dep versions). Pinning deps avoids most of it; the lazy imports mean
