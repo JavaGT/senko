@@ -7,6 +7,14 @@ import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.metrics.pairwise import cosine_similarity
 
+def _label_centers(x, labels):
+    uniq, inverse = np.unique(labels, return_inverse=True)
+    sums = np.zeros((len(uniq), x.shape[1]), dtype=np.float64)
+    np.add.at(sums, inverse, x)
+    counts = np.bincount(inverse, minlength=len(uniq)).astype(np.float64)
+    return uniq, sums / counts[:, None]
+
+
 class SpectralCluster:
     """A spectral clustering method using unnormalized Laplacian of affinity matrix.
     This implementation is adapted from https://github.com/speechbrain/speechbrain.
@@ -51,13 +59,9 @@ class SpectralCluster:
         n_elems = int((1 - pval) * A.shape[0])
         n_elems = min(n_elems, A.shape[0]-self.min_pnum)
 
-        # For each row in a affinity matrix
-        for i in range(A.shape[0]):
-            low_indexes = np.argsort(A[i, :])
-            low_indexes = low_indexes[0:n_elems]
-
-            # Replace smaller similarity values by 0s
-            A[i, low_indexes] = 0
+        if n_elems > 0:
+            idx = np.argpartition(A, n_elems - 1, axis=1)[:, :n_elems]
+            np.put_along_axis(A, idx, 0.0, axis=1)
         return A
 
     def get_laplacian(self, M):
@@ -71,8 +75,13 @@ class SpectralCluster:
         if k_oracle is None:
             k_oracle = self.k
 
-        # Use numpy's eigh directly
-        lambdas, eig_vecs = np.linalg.eigh(L)
+        hi = max(self.max_num_spks, int(k_oracle) if k_oracle is not None else 0)
+        hi = min(hi, L.shape[0] - 1)
+        try:
+            from scipy.linalg import eigh as _eigh_subset
+            lambdas, eig_vecs = _eigh_subset(L, subset_by_index=[0, hi])
+        except ImportError:
+            lambdas, eig_vecs = np.linalg.eigh(L)
 
         if k_oracle is not None:
             num_of_spk = k_oracle
@@ -168,23 +177,20 @@ class CommonClustering:
         return labels
 
     def filter_minor_cluster(self, labels, x, min_cluster_size):
-        cset = np.unique(labels)
-        csize = np.array([(labels == i).sum() for i in cset])
-        minor_idx = np.where(csize < self.min_cluster_size)[0]
-        if len(minor_idx) == 0:
+        uniq, inverse = np.unique(labels, return_inverse=True)
+        counts = np.bincount(inverse)
+        minor_clusters = counts < min_cluster_size
+        if not minor_clusters.any():
             return labels
 
-        minor_cset = cset[minor_idx]
-        major_idx = np.where(csize >= self.min_cluster_size)[0]
+        major_idx = np.where(~minor_clusters)[0]
         if len(major_idx) == 0:
             return np.zeros_like(labels)
-        major_cset = cset[major_idx]
-        major_center = np.stack([x[labels == i].mean(0) \
-            for i in major_cset])
-        for i in range(len(labels)):
-            if labels[i] in minor_cset:
-                cos_sim = cosine_similarity(x[i][np.newaxis], major_center)
-                labels[i] = major_cset[cos_sim.argmax()]
+        _, centers = _label_centers(x, labels)
+        major_center = centers[major_idx]
+        minor_mask = minor_clusters[inverse]
+        cos_sim = cosine_similarity(x[minor_mask], major_center)
+        labels[minor_mask] = uniq[major_idx[cos_sim.argmax(axis=1)]]
 
         return labels
 
@@ -195,8 +201,7 @@ class CommonClustering:
             cset = np.unique(labels)
             if len(cset) == 1:
                 break
-            centers = np.stack([x[labels == i].mean(0) \
-                for i in cset])
+            _, centers = _label_centers(x, labels)
             affinity = cosine_similarity(centers, centers)
             affinity = np.triu(affinity, 1)
             idx = np.unravel_index(np.argmax(affinity), affinity.shape)

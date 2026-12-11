@@ -716,12 +716,13 @@ class Diarizer:
 
         # Calculate speaker centroids (voice fingerprints)
         centroids = {}
-        for speaker_idx in range(len(uniq)):
-            speaker_mask = new_labels == speaker_idx
-            speaker_embeddings = embeddings[speaker_mask]
-            centroid = np.mean(speaker_embeddings, axis=0)
-            speaker_id = f"SPEAKER_{speaker_idx + 1:02d}"
-            centroids[speaker_id] = centroid
+        if len(uniq):
+            sums = np.zeros((len(uniq), embeddings.shape[1]), dtype=np.float64)
+            np.add.at(sums, new_labels, embeddings)
+            counts = np.bincount(new_labels, minlength=len(uniq)).astype(np.float64)
+            for speaker_idx, centroid in enumerate(sums / counts[:, None]):
+                speaker_id = f"SPEAKER_{speaker_idx + 1:02d}"
+                centroids[speaker_id] = centroid
 
         # Combine subsegments with their speaker labels
         seg_list = [(i, j) for i, j in zip(subsegments, new_labels)]
