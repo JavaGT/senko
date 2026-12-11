@@ -938,7 +938,11 @@ public class EmbeddingsProcessor {
         let config = MLModelConfiguration()
         config.computeUnits = .cpuAndNeuralEngine
         do {
-            model = try MLModel(contentsOf: URL(fileURLWithPath: path), configuration: config)
+            var modelURL = URL(fileURLWithPath: path)
+            if path.hasSuffix(".mlpackage") {
+                modelURL = try MLModel.compileModel(at: modelURL)
+            }
+            model = try MLModel(contentsOf: modelURL, configuration: config)
             let shape: [NSNumber] = [NSNumber(value: 16), NSNumber(value: 150), NSNumber(value: 80)]
             let input = try MLMultiArray(shape: shape, dataType: .float32)
             pooledInput = input

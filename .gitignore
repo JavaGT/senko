@@ -24,3 +24,4 @@ audio/
 examples/*
 !examples/*.py
 build4/
+models/camplusplus_batch16.mlmodelc/

@@ -228,6 +228,12 @@ class Diarizer:
                         except Exception:
                             self.embeddings_model = None
                     if self.embeddings_model is None:
+                        try:
+                            from .embed_coreml import EmbeddingsProcessorCoreML
+                            self.embeddings_model = EmbeddingsProcessorCoreML(config.VAD_COREML_LIB_PATH, config.EMBEDDINGS_COREML_PATH)
+                        except Exception:
+                            self.embeddings_model = None
+                    if self.embeddings_model is None:
                         import coremltools as ct
                         try:
                             from coremltools.models import CompiledMLModel
