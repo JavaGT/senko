@@ -163,6 +163,16 @@ Every optimization above is fixture-verified bit-identical unless noted:
   `newman` variant, and the resolution sweep read ground truth. Named
   next steps: AMI-IHM real-data A/B, a no-ground-truth γ plateau selection
   rule, and a `pyannote.metrics` cross-check of the local DER scorer.
+  **Prototype implemented** on branch `prototype/leiden-long-clustering`:
+  `LeidenCluster` (chunked cosine kNN, k=30, clipped weights, symmetric
+  union, seeded `newman` Leiden via scikit-network) behind the existing
+  `CommonClustering` interface, used for ≥1200 s audio with automatic
+  UMAP+HDBSCAN fallback (`SENKO_LONG_CLUSTERING=umap` forces the old
+  path). Synthetic-only validation so far: ARI 1.000, deterministic
+  repeats, ~0.3 s at N=1800 and ~1.2 s at N=4252 including graph build
+  (machine heavily loaded). Promotion still gated on the real-data
+  A/B and plateau rule above; `tests/test_leiden_clustering.py` covers
+  plumbing, determinism, and the fallback wiring.
 - **Blockwise processing for hour-long files** (fbank→embeddings in
   blocks, one global clustering): peak memory drops ~0.29 GB per buffer
   per hour of speech, bit-identical results. Not yet implemented.

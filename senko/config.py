@@ -44,6 +44,7 @@ else:
 CLUSTER = PACKAGE_DIR / 'cluster'
 SPECTRAL_YAML = str(CLUSTER / 'conf' / 'spectral.yaml')
 UMAP_HDBSCAN_YAML = str(CLUSTER / 'conf' / 'umap_hdbscan.yaml')
+LEIDEN_YAML = str(CLUSTER / 'conf' / 'leiden.yaml')
 
 # Check if the primary models directory exists where we expect it
 if not MODELS.exists():

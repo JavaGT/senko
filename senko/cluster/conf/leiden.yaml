@@ -1,0 +1,15 @@
+# Prototype: Leiden community detection on a cosine kNN graph for long audio.
+# Recipe follows GT-EXPERIMENTS.md (kNN graph, clipped-cosine weights,
+# symmetric union) with the recommended Newman modularity instead of the
+# scikit-network Dugué default. Not yet validated on real long-form data;
+# see PERFORMANCE.md "Open directions".
+
+cluster:
+  args:
+    cluster_type: leiden
+    mer_cos: 0.875
+    n_neighbors: 30
+    resolution: 1.0
+    modularity: 'newman'
+    seed: 0
+    min_cluster_size: 10

@@ -50,6 +50,7 @@ classifiers = [
 dependencies = [
     "numpy",
     "scikit-learn",
+    "scikit-network",
     "umap-learn",
     "hdbscan",
     "numba",

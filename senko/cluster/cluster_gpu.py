@@ -154,6 +154,12 @@ class CommonClustering:
         elif self.cluster_type == 'umap_hdbscan':
             kwargs['min_cluster_size'] = min_cluster_size
             self.cluster = UmapHdbscan(**kwargs)
+        elif self.cluster_type == 'leiden':
+            # Graph community detection is sequential CPU work even on the
+            # GPU path (see GPU-CLUSTERING-RESEARCH.md); reuse the CPU
+            # implementation rather than duplicating it here.
+            from .cluster_cpu import LeidenCluster
+            self.cluster = LeidenCluster(**kwargs)
         elif self.cluster_type == 'AHC':
             self.cluster = AHCluster(**kwargs)
         else:
