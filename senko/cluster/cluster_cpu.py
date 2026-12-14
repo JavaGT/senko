@@ -140,6 +140,89 @@ class UmapHdbscan:
         labels = hdbscan.HDBSCAN(min_samples=self.min_samples, min_cluster_size=self.min_cluster_size).fit_predict(umap_X)
         return labels
 
+class LeidenCluster:
+    """Leiden community detection on a cosine kNN graph of the embeddings.
+
+    Prototype replacement for the UMAP+HDBSCAN long-audio path (see
+    PERFORMANCE.md "Open directions" and GT-EXPERIMENTS.md): build a
+    sparse graph whose edges join each embedding to its k nearest
+    cosines neighbours (weights clipped at 0, symmetrised by union),
+    then run seeded Leiden modularity maximisation. This drops the
+    umap/numba/hdbscan imports and the cold first-fit JIT spike, and
+    makes labels reproducible run-to-run for a fixed seed.
+
+    Interface matches UmapHdbscan/SpectralCluster: (N, C) in, labels out.
+    The caller (Diarizer) falls back to UMAP+HDBSCAN if this raises.
+    """
+
+    def __init__(self, n_neighbors=30, resolution=1.0, modularity='newman', seed=0):
+        self.n_neighbors = n_neighbors
+        self.resolution = resolution
+        self.modularity = modularity
+        self.seed = seed
+
+    def _cosine_knn_graph(self, X):
+        from scipy import sparse
+
+        X = np.asarray(X, dtype=np.float32)
+        n = X.shape[0]
+        k = int(min(self.n_neighbors, n - 1))
+        if k < 1:
+            raise ValueError('LeidenCluster needs at least 2 embeddings')
+
+        norms = np.linalg.norm(X, axis=1, keepdims=True)
+        Xn = X / np.where(norms == 0, 1.0, norms)
+
+        rows, cols, data = [], [], []
+        chunk = 1024
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            sims = Xn[start:end] @ Xn.T
+            sims[np.arange(end - start), np.arange(start, end)] = -np.inf
+            if k < n - 1:
+                idx = np.argpartition(-sims, k - 1, axis=1)[:, :k]
+            else:
+                idx = np.tile(np.arange(n), (end - start, 1))
+            vals = np.take_along_axis(sims, idx, axis=1)
+            mask = (vals > 0).ravel()
+            if not mask.any():
+                continue
+            rows.append(np.repeat(np.arange(start, end), idx.shape[1])[mask])
+            cols.append(idx.ravel()[mask])
+            data.append(vals.ravel()[mask])
+
+        if not rows:
+            raise ValueError('LeidenCluster: cosine kNN graph has no positive edges')
+        adjacency = sparse.csr_matrix(
+            (np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))),
+            shape=(n, n),
+        )
+        # Symmetrised union: an edge in either direction joins the pair,
+        # keeping the stronger of the two weights.
+        adjacency = adjacency.maximum(adjacency.T)
+        adjacency.setdiag(0)
+        adjacency.eliminate_zeros()
+        if adjacency.nnz == 0:
+            raise ValueError('LeidenCluster: cosine kNN graph has no positive edges')
+        return adjacency
+
+    def __call__(self, X):
+        from sknetwork.clustering import Leiden
+
+        adjacency = self._cosine_knn_graph(X)
+        labels = Leiden(
+            resolution=self.resolution,
+            modularity=self.modularity,
+            random_state=self.seed,
+            return_probs=False,
+            return_aggregate=False,
+        ).fit_predict(adjacency)
+        labels = np.asarray(labels).reshape(-1)
+        if labels.shape[0] != X.shape[0]:
+            raise ValueError('LeidenCluster returned labels of the wrong length')
+        return labels
+
+
 class CommonClustering:
     """Perfom clustering for input embeddings and output the labels.
     """
@@ -154,6 +237,8 @@ class CommonClustering:
         elif self.cluster_type == 'umap_hdbscan':
             kwargs['min_cluster_size'] = min_cluster_size
             self.cluster = UmapHdbscan(**kwargs)
+        elif self.cluster_type == 'leiden':
+            self.cluster = LeidenCluster(**kwargs)
         elif self.cluster_type == 'AHC':
             self.cluster = AHCluster(**kwargs)
         else:

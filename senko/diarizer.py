@@ -277,13 +277,15 @@ class Diarizer:
         ## Clustering ##
         ################
 
-        with open(config.SPECTRAL_YAML, 'r') as spectral_yaml, open(config.UMAP_HDBSCAN_YAML, 'r') as umap_hdbscan_yaml:
+        with open(config.SPECTRAL_YAML, 'r') as spectral_yaml, open(config.UMAP_HDBSCAN_YAML, 'r') as umap_hdbscan_yaml, open(config.LEIDEN_YAML, 'r') as leiden_yaml:
             self.spectral_config = yaml.safe_load(spectral_yaml)
             self.umap_hdbscan_config = yaml.safe_load(umap_hdbscan_yaml)
+            self.leiden_config = yaml.safe_load(leiden_yaml)
 
             if self._mer_cos is not None:
                 self.spectral_config['cluster']['args']['mer_cos'] = self._mer_cos
                 self.umap_hdbscan_config['cluster']['args']['mer_cos'] = self._mer_cos
+                self.leiden_config['cluster']['args']['mer_cos'] = self._mer_cos
 
             # Determine clustering location based on parameter or auto-selection
             if self.device != 'cuda':
@@ -325,6 +327,7 @@ class Diarizer:
 
             self.spectral_cluster = ClusteringClass(**self.spectral_config['cluster']['args'])
             self.umap_hdbscan_cluster = ClusteringClass(**self.umap_hdbscan_config['cluster']['args'])
+            self.leiden_cluster = ClusteringClass(**self.leiden_config['cluster']['args'])
 
         self._print(f'Using {self.clustering_location.upper()} clustering')
         self._clustering_loaded = True
@@ -760,14 +763,27 @@ class Diarizer:
         self._ensure_clustering()
         wav_length = subsegments[-1][1]  # Using last segment's end time
 
+        long_clustering_used = None
         with suppress_stdout_stderr():
             if wav_length < 1200.0:                          # Use spectral clustering for short audio (< 20 min)
                 labels = self.spectral_cluster(embeddings)
-            else:                                            # Use UMAP+HDBSCAN for longer audio
-                if self._warmup and not self._umap_warmed:
-                    self._umap_warmed = True
-                    _ = self.umap_hdbscan_cluster(np.random.randn(512, 192).astype(np.float32))
-                labels = self.umap_hdbscan_cluster(embeddings)
+            else:                                            # Long audio: Leiden prototype, UMAP+HDBSCAN fallback
+                labels = None
+                if os.environ.get('SENKO_LONG_CLUSTERING', 'leiden').lower() != 'umap':
+                    try:
+                        labels = self.leiden_cluster(embeddings)
+                        long_clustering_used = 'Leiden'
+                    except Exception:
+                        labels = None
+                if labels is None:
+                    long_clustering_used = 'UMAP+HDBSCAN'
+                    if self._warmup and not self._umap_warmed:
+                        self._umap_warmed = True
+                        _ = self.umap_hdbscan_cluster(np.random.randn(512, 192).astype(np.float32))
+                    labels = self.umap_hdbscan_cluster(embeddings)
+
+        if long_clustering_used is not None:
+            self._print(f"Long-audio clustering: {long_clustering_used}")
 
         # Normalize labels to consecutive integers starting from 0 (these will be incremented by 1 when creating final speaker IDs)
         uniq, new_labels = np.unique(labels, return_inverse=True)
