@@ -26,6 +26,7 @@ medians. Structure (what work was removed) is the reliable part.
 | Resident startup to ready | ~5.6 s (external bench worker) | 0.82 s (Admin) | in-package `senko.resident` |
 | Steady-state diarize (short clip) | ~0.1 s | unchanged | already fast; wins are in load and long files |
 | Spectral clustering, N=2000 | 3.01 s | 2.71 s | subset eigen + vectorized pruning/filters (Server) |
+| Spectral clustering, sparse eigensolve N=2000 | 2.02 s | 0.44 s (stage) | chunked top-k CSR + sparse Lanczos; min-of-reps on a heavily loaded Server (within-run ratios reliable, absolutes inflated). N=1000: 0.27 s → 0.18 s |
 | Fbank extraction, dense 2000 subsegments | 0.51 s | 0.14 s | window/mel/scratch caching (Server) |
 | Clustering step, long files (UMAP path) | 1.7–2.8 s | 0.02–0.03 s with Leiden alternative | research result, not yet integrated; see below |
 
@@ -87,6 +88,20 @@ Now:
   Laplacian (bit-identical, ~64 MB less peak at N=2000), batched
   minor-cluster reassignment, one-pass `bincount` centres (bit-exact
   per-column accumulation). Mirrored in `cluster_gpu.py`.
+- Spectral, large N (≥700 embeddings): the pruned affinity is ~98%
+  zeros, so for large N the dense subset eigensolve is replaced by a
+  chunked top-k CSR affinity build (same keep-counts/symmetrisation,
+  never materialises N×N) plus sparse Lanczos (`eigsh`,
+  `which='SM'`, seeded start vector for determinism) for the same
+  first `max_num_spks+1` eigenpairs, then the identical eigengap
+  count and KMeans. Measured stage speedup 4.6× at N=2000 (eigensolve
+  1.54 s → 0.20–0.27 s), 1.5× at N=1000; labels identical to the
+  dense path on synthetic fixtures (ARI 1.000, Δλ ≤ 6e-5). Any
+  sparse failure (non-convergence, denser-than-expected pruning)
+  falls back to the dense path above. KMeans `n_init` is pinned to
+  1 (the modern sklearn default with k-means++, but the dependency
+  is unpinned and older versions default to 10 inits). Real-data
+  DER A/B still pending, as for Leiden promotion below.
 - CPU UMAP deliberately stays unseeded (seeding forces single-threaded
   UMAP; see the comment in `cluster_cpu.py`).
 
@@ -117,7 +132,10 @@ Every optimization above is fixture-verified bit-identical unless noted:
 - Fbank features: per-subsegment max diff 0.0 before/after the C++ changes.
 - VAD segment lists identical before/after the Swift rewrite.
 - Clustering: labels, pruning counts, and minor-filter results identical
-  on fixed-seed fixtures (CPU and GPU mirrors).
+  on fixed-seed fixtures (CPU and GPU mirrors). Sparse spectral:
+  `tests/test_spectral_clustering.py` (agreement with the dense path,
+  determinism, small-N dense path, dense fallback, disconnected
+  graph); sparse-vs-dense affinity max diff ~1e-7 on a fixture.
 - Wheel staging: with the compiled model removed, CMake regenerates it at
   configure time and the staged wheel contains it (and not the duplicate
   `.mlpackage`); with the compiled model unavailable, the `.mlpackage`
@@ -178,6 +196,18 @@ Every optimization above is fixture-verified bit-identical unless noted:
   per hour of speech, bit-identical results. Not yet implemented.
 - **Idle-machine timing re-measure** of the concurrent-load change; the
   Server numbers above were taken under load 10–140.
+- **Fbank compute-once across overlapping subsegments** (C++): frames
+  are recomputed ~2.44× due to the 1.5 s window / 0.6 s shift overlap;
+  per-frame ops are local and only the column-mean step is
+  subsegment-global, so a frame-index-keyed cache would be
+  bit-identical. Ceiling is small (fbank ≤ ~0.15 s per 2000
+  subsegments already; ≤ ~1.2× slice), so it waits behind the
+  clustering work above.
+- **Torch-path cold-start re-measure**: every timing in this file is
+  CoreML; the CUDA/CPU-torch path (torch import, `jit.load`, 4×
+  batch-80 warmup predicts, Silero single-thread VAD) has never been
+  stage-timed in this repo, and is the only regime where embeddings
+  could plausibly dominate ≥90% of runtime.
 - **CI gate** around `scripts/bench-cold-load.py` (ratio-based, with the
   load guard), and per-arch CI builds for the compiled CoreML artifact.
 
