@@ -159,6 +159,24 @@ Every optimization above is fixture-verified bit-identical unless noted:
   noise). Palette-4 collapses fidelity (cosine ~0.6). Neither ships
   without an OpenBench DER/SCA run (`evaluation/` in this repo; datasets
   not present locally).
+- **Model-level CoreML variants (measured, rejected 2026-12-15).**
+  The shipped CAM++ graph is already FP16 in the MIL. Re-exporting
+  it here took three further candidates off the table, all measured
+  through the Swift bridge on the M4 (interleaved runs; machine
+  heavily loaded, absolutes inflated): (a) `computeUnits=.all`
+  vs the shipped `.cpuAndNeuralEngine` — no difference (6.7–7.6 ms
+  per batch-16 both ways, outputs bit-identical; CPU-only is
+  129 ms, so the ANE path is genuinely engaged); (b) a statically
+  shape-(32,150,80) re-export — 0.62 ms/utterance vs 0.41–0.66 for
+  batch-16 interleaved, i.e. no throughput gain (batch-16 already
+  saturates), outputs bit-identical per row; (c) BatchNorm folding
+  via `torch.jit.optimize_for_inference` — the exported model is
+  byte-identical to the plain export (most CAM++ batch norms are
+  pre-activation, and the ANE compiler fuses what remains). A
+  re-exported model also costs a one-off 15–56 s ANE compile on
+  first load per machine (compile-cache keyed on the graph), which
+  any model change would re-impose on every user. Exact FLOP census
+  from the MIL: 0.81 GMAC/utterance, of which the FCM head is 45%.
 - **GPU/ANE clustering.** At Senko sizes (N ≈ 1k–10k embeddings) the
   distance matmul is already Accelerate-threaded CPU work (200 ms at
   N=10k); GPU/ANE would save ≤ ~0.5 s at maximum N and nothing at
@@ -196,6 +214,16 @@ Every optimization above is fixture-verified bit-identical unless noted:
   per hour of speech, bit-identical results. Not yet implemented.
 - **Idle-machine timing re-measure** of the concurrent-load change; the
   Server numbers above were taken under load 10–140.
+- **Shared FCM+TDNN trunk across overlapping subsegments** (model
+  split): the head+TDNN before the first CAM gate is time-local and
+  is 47% of CAM++ MACs, recomputed ~2.5× by window overlap. Running
+  it once per VAD segment and slicing per-window features for the
+  blocks would cap at ~1.4× the embeddings stage (the CAM gates
+  pool over the whole window, so nothing past the first gate can be
+  shared exactly), needs a split two-model export plus Swift
+  windowing work, and is only near-exact at window edges (receptive
+  field vs zero-padding) — needs real-data DER validation that
+  does not exist locally yet.
 - **Fbank compute-once across overlapping subsegments** (C++): frames
   are recomputed ~2.44× due to the 1.5 s window / 0.6 s shift overlap;
   per-frame ops are local and only the column-mean step is
