@@ -8,6 +8,11 @@ install()
 
 import numpy as np
 
+# Sparse spectral helpers live in cluster_cpu (single owner); the GPU
+# path reuses them and only the dense fallback differs (cuML-accel
+# may intercept the dense eigensolve/KMeans on CUDA).
+from .cluster_cpu import _SPARSE_SPECTRAL_MIN_N, _num_spks_from_lambdas, _sparse_spectral_embs
+
 def _label_centers(x, labels):
     uniq, inverse = np.unique(labels, return_inverse=True)
     inverse = inverse.reshape(-1)
@@ -31,6 +36,23 @@ class SpectralCluster:
         self.k = oracle_num
 
     def __call__(self, X, pval=None, oracle_num=None):
+        # Sparse route for large N: identical pruning/count/KMeans
+        # semantics, Lanczos instead of the dense eigensolve. Any
+        # failure (non-convergence, denser-than-expected pruning,
+        # missing scipy) falls back to the historical dense path.
+        if X.shape[0] >= _SPARSE_SPECTRAL_MIN_N:
+            try:
+                k_oracle = self.k if oracle_num is None else oracle_num
+                hi = max(self.max_num_spks, int(k_oracle) if k_oracle is not None else 0)
+                hi = min(hi, X.shape[0] - 1)
+                lambdas, eig_vecs = _sparse_spectral_embs(
+                    X, self.pval if pval is None else pval, self.min_pnum, hi)
+                num_of_spk = _num_spks_from_lambdas(
+                    lambdas, self.min_num_spks, self.max_num_spks, k_oracle)
+                return self.cluster_embs(eig_vecs[:, :num_of_spk], num_of_spk)
+            except Exception:
+                pass
+
         # Similarity matrix computation
         sim_mat = self.get_sim_mat(X)
 
@@ -87,19 +109,18 @@ class SpectralCluster:
         except ImportError:
             lambdas, eig_vecs = np.linalg.eigh(L)
 
-        if k_oracle is not None:
-            num_of_spk = k_oracle
-        else:
-            lambda_gap_list = self.getEigenGaps(
-                lambdas[self.min_num_spks - 1:self.max_num_spks + 1])
-            num_of_spk = np.argmax(lambda_gap_list) + self.min_num_spks
+        num_of_spk = _num_spks_from_lambdas(
+            lambdas, self.min_num_spks, self.max_num_spks, k_oracle)
 
         emb = eig_vecs[:, :num_of_spk]
         return emb, num_of_spk
 
     def cluster_embs(self, emb, k):
         from sklearn.cluster import KMeans
-        kmeans = KMeans(n_clusters=k, random_state=0)
+        # n_init pinned: sklearn >=1.4 defaults to a single init
+        # ('auto' with k-means++), but the dependency is unpinned and
+        # older versions default to 10 inits -- a 10x KMeans cost.
+        kmeans = KMeans(n_clusters=k, random_state=0, n_init=1)
         labels = kmeans.fit_predict(emb)
         return labels
 
